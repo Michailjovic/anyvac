@@ -56,8 +56,18 @@ clean:
         each value an object keyed by vacuum entity_id/duid with that
         vacuum's own `fan_speed`/`mop_mode`/`mop_intensity`/`repeat`. Each
         vacuum doing a pass keeps its own settings; a vacuum with no entry
-        for a pass it's assigned to just runs it with firmware defaults.
+        for a pass it's assigned to runs it with its chosen preset
+        (`anyvac.select_preset`).
       example: '{"wet": {"vacuum.s8_maxv_ultra": {"mop_intensity": "high", "repeat": 2}}}'
+      selector:
+        object:
+    preset:
+      name: Preset
+      description: >-
+        A setting preset by name or id — for every vacuum that has it — or
+        an object {vacuum entity_id/duid: preset}. Without it each vacuum
+        uses its chosen preset (`anyvac.select_preset`); `settings` wins.
+      example: '"Quick"'
       selector:
         object:
     batch:
@@ -113,6 +123,15 @@ plan:
       name: Settings
       description: >-
         Per-vacuum, per-pass mop/fan settings — same shape as `anyvac.clean`.
+      selector:
+        object:
+    preset:
+      name: Preset
+      description: >-
+        A setting preset by name or id — for every vacuum that has it — or
+        an object {vacuum entity_id/duid: preset}. Without it each vacuum
+        uses its chosen preset (`anyvac.select_preset`); `settings` wins.
+      example: '"Quick"'
       selector:
         object:
     batch:
@@ -496,6 +515,12 @@ edit_job:
         and for the room each one cleans now (applied right away).
       selector:
         object:
+    preset:
+      name: Preset
+      description: >-
+        Preset of the added rooms, as in `anyvac.clean`.
+      selector:
+        object:
 
 cancel:
   name: Cancel
@@ -567,6 +592,58 @@ pin_room:
       selector:
         entity:
           domain: vacuum
+
+set_presets:
+  name: Set presets
+  description: >-
+    Replace a vacuum's setting presets — the named "how" bundles (suction,
+    mop mode, mop intensity, passes) a clean is sent with. The planner uses
+    the chosen one whenever a clean comes without `settings`, from any card,
+    automation or voice assistant.
+  fields:
+    vacuum:
+      name: Vacuum
+      description: Vacuum entity_id or duid.
+      required: true
+      selector:
+        entity:
+          domain: vacuum
+    presets:
+      name: Presets
+      description: >-
+        List of up to 8 presets, each {id, label, icon?, fan_speed?,
+        mop_mode?, mop_intensity?, repeat? (1-3)}. An empty list removes them.
+      required: true
+      example: '[{"id": "quick", "label": "Quick", "fan_speed": "balanced"}, {"id": "deep", "label": "Deep", "fan_speed": "max", "repeat": 2}]'
+      selector:
+        object:
+    active:
+      name: Chosen preset
+      description: >-
+        Id or label of the preset to choose. Omitted keeps the current
+        choice (or the first preset when it is gone).
+      selector:
+        text:
+
+select_preset:
+  name: Select preset
+  description: >-
+    Choose a vacuum's preset — the one its next clean is sent with when the
+    call has no `settings`. Shared by every dashboard and caller.
+  fields:
+    vacuum:
+      name: Vacuum
+      description: Vacuum entity_id or duid.
+      required: true
+      selector:
+        entity:
+          domain: vacuum
+    preset:
+      name: Preset
+      description: Id or label of the preset.
+      required: true
+      selector:
+        text:
 
 set_vacuum_role:
   name: Set vacuum role

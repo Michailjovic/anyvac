@@ -54,11 +54,15 @@
         },
         "settings": {
           "name": "Nastavení",
-          "description": "Nastavení sání/mopu pro jednotlivé vysavače a průchody (fan_speed, mop_mode, mop_intensity, repeat)."
+          "description": "Nastavení sání/mopu pro jednotlivé vysavače a průchody (fan_speed, mop_mode, mop_intensity, repeat). Vysavač bez záznamu pro svůj průchod použije svůj vybraný preset."
         },
         "batch": {
           "name": "Vysavače v dávce",
           "description": "Vysavače, které dostanou všechny místnosti jedním příkazem (pořadí podle aplikace Roborock). Jejich odeslanou část úklidu už nejde měnit."
+        },
+        "preset": {
+          "name": "Preset",
+          "description": "Preset nastavení podle jména nebo id — pro každý vysavač, který ho má — nebo objekt {vysavač: preset}. Bez něj každý vysavač použije svůj vybraný preset (anyvac.select_preset); settings vyhrává."
         }
       }
     },
@@ -84,11 +88,15 @@
         },
         "settings": {
           "name": "Nastavení",
-          "description": "Nastavení sání/mopu – stejný tvar jako u anyvac.clean."
+          "description": "Nastavení sání/mopu – stejný tvar jako u anyvac.clean. Vysavač bez záznamu pro svůj průchod použije svůj vybraný preset."
         },
         "batch": {
           "name": "Vysavače v dávce",
           "description": "Vysavače, které dostanou všechny místnosti jedním příkazem (pořadí podle aplikace Roborock). Jejich odeslanou část úklidu už nejde měnit."
+        },
+        "preset": {
+          "name": "Preset",
+          "description": "Preset nastavení podle jména nebo id — pro každý vysavač, který ho má — nebo objekt {vysavač: preset}. Bez něj každý vysavač použije svůj vybraný preset (anyvac.select_preset); settings vyhrává."
         }
       }
     },
@@ -215,6 +223,10 @@
         "vacuums": {
           "name": "Vysavače",
           "description": "Které vysavače smí přidané místnosti převzít, jako u anyvac.clean (seznam, nebo seznamy dry / wet). Výchozí: omezení, se kterým byl úklid spuštěn."
+        },
+        "preset": {
+          "name": "Preset",
+          "description": "Preset přidaných místností, jako u anyvac.clean."
         }
       }
     },
@@ -493,6 +505,38 @@
         "role": {
           "name": "Role",
           "description": "dry = jen vysávání, wet = jen mopování, both = obojí, auto = co umí hardware (výchozí)."
+        }
+      }
+    },
+    "set_presets": {
+      "name": "Nastavit presety",
+      "description": "Nahradí presety nastavení vysavače — pojmenované sady „jak uklízet“ (sání, režim a intenzita mopu, počet průjezdů). Plánovač použije vybraný preset vždy, když úklid přijde bez settings, z jakékoli karty, automatizace nebo hlasového asistenta.",
+      "fields": {
+        "vacuum": {
+          "name": "Vysavač",
+          "description": "Entita vysavače nebo duid."
+        },
+        "presets": {
+          "name": "Presety",
+          "description": "Seznam nejvýš 8 presetů, každý {id, label, icon?, fan_speed?, mop_mode?, mop_intensity?, repeat? (1–3)}. Prázdný seznam presety smaže."
+        },
+        "active": {
+          "name": "Vybraný preset",
+          "description": "Id nebo název presetu, který vybrat. Bez něj zůstane dosavadní výběr (nebo první preset, když ten zmizel)."
+        }
+      }
+    },
+    "select_preset": {
+      "name": "Vybrat preset",
+      "description": "Vybere preset vysavače — ten, se kterým pojede další úklid, když volání nemá settings. Sdílené pro všechny dashboardy i volající.",
+      "fields": {
+        "vacuum": {
+          "name": "Vysavač",
+          "description": "Entita vysavače nebo duid."
+        },
+        "preset": {
+          "name": "Preset",
+          "description": "Id nebo název presetu."
         }
       }
     }

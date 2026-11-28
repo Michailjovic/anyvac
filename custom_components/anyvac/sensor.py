@@ -104,6 +104,8 @@ class AnyVacMapSensor(CoordinatorEntity[AnyVacCoordinator], SensorEntity):
             "wash_min",
             # 1.66.0 — vacuum role for the planner (roles.py).
             "role", "role_set", "role_effective",
+            # 1.67.0 — setting presets (presets.py).
+            "presets", "preset_active", "presets_set",
         }
     )
 
@@ -158,6 +160,7 @@ class AnyVacMapSensor(CoordinatorEntity[AnyVacCoordinator], SensorEntity):
             "live": self.coordinator.live_for(self._duid),
             "live_stats": self.coordinator.live_stats_for(self._duid),
             **self.coordinator.role_attrs(self._duid),
+            **self.coordinator.preset_attrs(self._duid),
         }
 
 

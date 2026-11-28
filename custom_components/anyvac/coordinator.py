@@ -41,6 +41,7 @@ from . import coverage as covmod
 from . import homeframe, livediff, localchannel
 from . import reach as reachmod
 from . import roles as rolesmod
+from . import presets as presetsmod
 from . import battery as batterymod
 from . import transit as transitmod
 from .const import (
@@ -1396,6 +1397,13 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # its old `clean_type` config only for a vacuum without one. Persisted.
         self._roles_store: Store = Store(hass, 1, f"{DOMAIN}_vacuum_roles")
         self._vacuum_roles: dict[str, str] = {}
+        # Setting presets (presets.py, 1.67.0): {duid: {"presets": [...],
+        # "active": id | None}}. A duid with an entry was set by the user (even
+        # to an empty list); the card uploads its old config only for a vacuum
+        # without one. The planner uses the active preset whenever a call has
+        # no `settings` for that vacuum. Persisted.
+        self._presets_store: Store = Store(hass, 1, f"{DOMAIN}_presets")
+        self._presets: dict[str, dict[str, Any]] = {}
         # Room cleaning sequence (docs/19): the order configured in the Roborock app,
         # which is dominant regardless of what order HA sends segment ids in — the
         # firmware always visits rooms in this order (confirmed in the field across
@@ -2402,6 +2410,54 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         self._delay_save(self._roles_store, lambda: dict(self._vacuum_roles), 1)
         self.async_update_listeners()
 
+    def presets_for(self, duid: str) -> list[dict[str, Any]]:
+        entry = (getattr(self, "_presets", None) or {}).get(duid) or {}
+        return [dict(p) for p in entry.get("presets") or []]
+
+    def active_preset(self, duid: str) -> dict[str, Any] | None:
+        entry = (getattr(self, "_presets", None) or {}).get(duid) or {}
+        return presetsmod.active(entry.get("presets") or [], entry.get("active"))
+
+    def preset_attrs(self, duid: str) -> dict[str, Any]:
+        """What the map sensor publishes: the vacuum's presets, the chosen one
+        and whether the presets were ever set here."""
+        act = self.active_preset(duid)
+        return {
+            "presets": self.presets_for(duid),
+            "preset_active": act["id"] if act else None,
+            "presets_set": duid in (getattr(self, "_presets", None) or {}),
+        }
+
+    def set_presets(self, duid: str, presets: Any, active: str | None = None) -> None:
+        """Replace a vacuum's presets (anyvac.set_presets). The choice is kept
+        when that preset is still there, else `active`, else the first."""
+        clean = presetsmod.normalize(presets)
+        if not hasattr(self, "_presets"):
+            self._presets = {}
+        prev = (self._presets.get(duid) or {}).get("active")
+        want = active if active is not None else prev
+        chosen = presetsmod.find(clean, want) if want else None
+        if active is not None and chosen is None:
+            raise ValueError(f"unknown preset {active!r}")
+        self._presets[duid] = {
+            "presets": clean,
+            "active": (chosen or (clean[0] if clean else {})).get("id"),
+        }
+        self._delay_save(self._presets_store, lambda: dict(self._presets), 1)
+        self.async_update_listeners()
+
+    def select_preset(self, duid: str, ref: str) -> None:
+        """Choose a vacuum's preset by id or label (anyvac.select_preset)."""
+        entry = (getattr(self, "_presets", None) or {}).get(duid)
+        chosen = presetsmod.find((entry or {}).get("presets") or [], ref)
+        if chosen is None:
+            raise ValueError(f"vacuum has no preset {ref!r}")
+        if entry.get("active") == chosen["id"]:
+            return
+        entry["active"] = chosen["id"]
+        self._delay_save(self._presets_store, lambda: dict(self._presets), 1)
+        self.async_update_listeners()
+
     @property
     def room_sequence(self) -> dict[str, int]:
         """Kept for older cards (docs/19): the hand-edited order is gone (docs/52
@@ -2521,6 +2577,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     "id": it["id"], "room": it.get("room"), "rooms": it.get("rooms"),
                     "kind": it.get("kind"), "state": state, "pct": pct,
                     "est_min": it.get("est_min"), "manual": bool(it.get("manual")),
+                    "repeat": it.get("repeat") or 1, "fan_speed": it.get("fan_speed"),
                     "start_at": at(start_finish[0]) if start_finish else None,
                     "finish_at": at(start_finish[1]) if start_finish else it.get("done_at"),
                 }
@@ -3912,6 +3969,18 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             self._vacuum_roles = {
                 str(d): str(r) for d, r in roles.items() if str(r) in rolesmod.ROLES
             }
+        presets_store = getattr(self, "_presets_store", None)
+        stored = await presets_store.async_load() if presets_store else None
+        if isinstance(stored, dict):
+            self._presets = {}
+            for d, entry in stored.items():
+                try:
+                    clean = presetsmod.normalize((entry or {}).get("presets") or [])
+                except (ValueError, TypeError, AttributeError):
+                    _LOGGER.warning("AnyVac: dropped unreadable presets of %s", d)
+                    continue
+                act = presetsmod.active(clean, (entry or {}).get("active"))
+                self._presets[str(d)] = {"presets": clean, "active": act["id"] if act else None}
         lay = await self._layers_store.async_load()
         if isinstance(lay, dict):
             self._view_layers = {

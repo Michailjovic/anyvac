@@ -11,6 +11,9 @@ Public command interface for the card (and automations):
 - ``anyvac.goto``       — pin & go; click as PERCENT of the map image, mm math here.
 - ``anyvac.zone_clean`` — zone clean; corners as percent, mm math here.
 - ``anyvac.cancel``     — tear down running jobs and send the started robots home.
+- ``anyvac.set_presets`` / ``anyvac.select_preset`` — the vacuum's setting
+  presets and the chosen one, used whenever a call has no ``settings``
+  (presets.py, 1.67.0).
 - ``anyvac.set_vacuum_role`` — the vacuum's role (dry / wet / both / auto), the
   planner's default when a call has no ``vacuums`` (roles.py, 1.66.0).
 - ``anyvac.select_rooms`` / ``anyvac.pin_room`` / ``anyvac.set_layers`` /
@@ -80,6 +83,7 @@ from . import livediff, localprobe
 from . import reach as reachmod
 from .const import DOMAIN
 from .jobrunner import JobRunner, _active_jobs as _runner_jobs
+from . import presets as presetsmod
 from . import roles as rolesmod
 from .planner import CleanPlanner, duid_for_entity, vacuum_entity_for_duid
 
@@ -88,6 +92,8 @@ _LOGGER = logging.getLogger(__name__)
 SERVICE_SELECT_ROOMS = "select_rooms"
 SERVICE_PIN_ROOM = "pin_room"
 SERVICE_SET_VACUUM_ROLE = "set_vacuum_role"
+SERVICE_SET_PRESETS = "set_presets"
+SERVICE_SELECT_PRESET = "select_preset"
 SERVICE_SET_LAYERS = "set_layers"
 SERVICE_RESET_LEARNING = "reset_learning"
 SERVICE_CLEAN = "clean"
@@ -147,6 +153,8 @@ ALL_SERVICES = (
     SERVICE_GO_TO_SERVICE_POINT,
     SERVICE_PIN_ROOM,
     SERVICE_SET_VACUUM_ROLE,
+    SERVICE_SET_PRESETS,
+    SERVICE_SELECT_PRESET,
     SERVICE_SET_LAYERS,
     SERVICE_EDIT_JOB,
     SERVICE_RESET_LEARNING,
@@ -200,6 +208,26 @@ SET_VACUUM_ROLE_SCHEMA = vol.Schema(
         vol.Required("role"): vol.In(list(rolesmod.ROLES)),
     }
 )
+_PRESET_SCHEMA = vol.Schema(
+    {
+        vol.Required("id"): vol.All(str, vol.Length(min=1, max=40)),
+        vol.Optional("label"): vol.All(str, vol.Length(max=40)),
+        vol.Optional("icon"): str,
+        vol.Optional("fan_speed"): vol.Any(str, None),
+        vol.Optional("mop_mode"): vol.Any(str, None),
+        vol.Optional("mop_intensity"): vol.Any(str, None),
+        vol.Optional("repeat"): vol.Any(None, vol.All(vol.Coerce(int), vol.Range(min=1, max=3))),
+    }
+)
+SET_PRESETS_SCHEMA = vol.Schema(
+    {
+        vol.Required("vacuum"): str,
+        vol.Required("presets"): vol.All([_PRESET_SCHEMA], vol.Length(max=presetsmod.MAX_PRESETS)),
+        # Id or label of the preset to choose; omitted keeps the current choice.
+        vol.Optional("active"): str,
+    }
+)
+SELECT_PRESET_SCHEMA = vol.Schema({vol.Required("vacuum"): str, vol.Required("preset"): str})
 SET_LAYERS_SCHEMA = vol.Schema(
     {
         vol.Optional("dry"): bool,
@@ -392,6 +420,10 @@ CLEAN_SCHEMA = vol.Schema(
                 vol.Optional("wet"): {str: _SETTINGS_KIND_SCHEMA},
             }
         ),
+        # A preset by name or id (presets.py, 1.67.0): one for every vacuum
+        # that has it, or {vacuum entity_id/duid: preset}. Without it each
+        # vacuum uses its chosen preset; `settings` wins over both.
+        vol.Optional("preset"): vol.Any(str, {str: str}),
         # Vacuums that get all their rooms in one command, in the order set in
         # the Roborock app (docs/52 R7). Their part of the job cannot be
         # changed once sent.
@@ -427,6 +459,8 @@ EDIT_JOB_SCHEMA = vol.Schema(
                 vol.Optional("wet"): {str: _SETTINGS_KIND_SCHEMA},
             }
         ),
+        # Preset of the added rooms (as in `anyvac.clean`).
+        vol.Optional("preset"): vol.Any(str, {str: str}),
     }
 )
 # docs/40 §4.3 (Fáze 2): `frame: "home"` targets the point in the SHARED home
@@ -1652,6 +1686,43 @@ async def _probe_map_rate(
     }
 
 
+def _merge_preset_settings(
+    svc: str, planner: Any, coord: Any, preset: Any, settings: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """`preset` on a call as explicit per-vacuum settings, under the call's own
+    `settings` (those win per vacuum and pass). A name applies to every vacuum
+    that has a preset of that id or label; a vacuum without one keeps its
+    chosen preset. A name no vacuum has, or an unknown vacuum, is an error."""
+    if not preset:
+        return settings
+    wanted: dict[str, str] = {}
+    if isinstance(preset, str):
+        wanted = {d: preset for d in planner.devices if presetsmod.find(coord.presets_for(d), preset)}
+        if not wanted:
+            raise HomeAssistantError(f"anyvac.{svc}: no vacuum has a preset {preset!r}")
+    else:
+        for ref, name in preset.items():
+            duid = planner._resolve_duid(str(ref))
+            if not duid:
+                raise HomeAssistantError(f"anyvac.{svc}: unknown vacuum {ref}")
+            if not presetsmod.find(coord.presets_for(duid), name):
+                raise HomeAssistantError(f"anyvac.{svc}: {ref} has no preset {name!r}")
+            wanted[duid] = name
+    out: dict[str, Any] = {}
+    for kind in ("dry", "wet"):
+        # An empty entry is kept on purpose: "this preset sets nothing" must not
+        # fall back to the vacuum's chosen preset in the planner.
+        per = {d: presetsmod.settings_for(presetsmod.find(coord.presets_for(d), name), kind) for d, name in wanted.items()}
+        given = dict((settings or {}).get(kind) or {})
+        given_duids = {planner._resolve_duid(str(r)) for r in given}
+        for d, v in per.items():
+            if d not in given_duids:
+                given[d] = v
+        if given:
+            out[kind] = given
+    return out or None
+
+
 def _coordinators(hass: HomeAssistant) -> list[Any]:
     """All AnyVac coordinators (in practice one config entry)."""
     out = []
@@ -1877,12 +1948,30 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
                 call.data["room"], call.data.get("vacuum"), call.data.get("kind")
             )
 
-    async def _handle_set_vacuum_role(call: ServiceCall) -> None:
-        ref = str(call.data["vacuum"])
+    def _vacuum_duid(svc: str, ref: str) -> str:
+        """A vacuum given by duid or any of its entity ids."""
         duid = ref if any(ref in (c.data or {}) for c in _coordinators(hass)) else duid_for_entity(hass, ref)
         if not duid:
-            raise HomeAssistantError(f"anyvac.set_vacuum_role: unknown vacuum {ref}")
+            raise HomeAssistantError(f"anyvac.{svc}: unknown vacuum {ref}")
+        return duid
+
+    async def _handle_set_vacuum_role(call: ServiceCall) -> None:
+        duid = _vacuum_duid("set_vacuum_role", str(call.data["vacuum"]))
         _coordinator_for(hass, duid).set_vacuum_role(duid, call.data["role"])
+
+    async def _handle_set_presets(call: ServiceCall) -> None:
+        duid = _vacuum_duid("set_presets", str(call.data["vacuum"]))
+        try:
+            _coordinator_for(hass, duid).set_presets(duid, call.data["presets"], call.data.get("active"))
+        except ValueError as err:
+            raise HomeAssistantError(f"anyvac.set_presets: {err}") from err
+
+    async def _handle_select_preset(call: ServiceCall) -> None:
+        duid = _vacuum_duid("select_preset", str(call.data["vacuum"]))
+        try:
+            _coordinator_for(hass, duid).select_preset(duid, str(call.data["preset"]))
+        except ValueError as err:
+            raise HomeAssistantError(f"anyvac.select_preset: {err}") from err
 
     async def _handle_set_layers(call: ServiceCall) -> None:
         for coord in _coordinators(hass):
@@ -1933,24 +2022,32 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
             if duid:
                 await coord.async_refresh_app_sequence(duid)
 
-    async def _build(call: ServiceCall) -> tuple[list[dict[str, Any]], dict[str, Any], CleanPlanner]:
+    def _call_settings(svc: str, planner: CleanPlanner, coord: Any, call: ServiceCall) -> dict[str, Any] | None:
+        """The call's `settings`, with its `preset` resolved into them (1.67.0).
+        Kept in the job, so a room added later runs with the same preset."""
+        return _merge_preset_settings(
+            svc, planner, coord, call.data.get("preset"), call.data.get("settings")
+        )
+
+    async def _build(call: ServiceCall) -> tuple[list[dict[str, Any]], dict[str, Any], CleanPlanner, Any]:
         planner, coord = _planner()
         await _read_app_sequences(planner, coord, call.data.get("batch"))
         # Stored per-room pins (anyvac.pin_room, docs/18 §7e) are the default;
         # an explicit `pin` parameter on the call wins outright.
         pin = call.data.get("pin") or coord.room_pins or None
+        settings = _call_settings(call.service, planner, coord, call)
         items, plan = planner.build_tasks(
             rooms=[str(r) for r in call.data["rooms"]],
             mode=call.data.get("mode", "dry"),
             vacuums=call.data.get("vacuums"),
             pin=pin,
-            settings=call.data.get("settings"),
+            settings=settings,
             batch=call.data.get("batch"),
         )
-        return items, plan, planner
+        return items, plan, planner, settings
 
     async def _handle_clean(call: ServiceCall) -> None:
-        items, plan, planner = await _build(call)
+        items, plan, planner, settings = await _build(call)
         if not items:
             raise HomeAssistantError(
                 "anyvac.clean: no capable vacuum found for the requested rooms/mode "
@@ -1959,12 +2056,12 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
         _LOGGER.info("AnyVac clean: %s", {k: plan.get(k) for k in ("dry", "wet", "unassigned", "eta_min", "batch")})
         wash = {it["duid"]: planner.wash_info(it["duid"]) for it in items}
         await _start_job(
-            hass, items, mode=call.data.get("mode", "dry"), settings=call.data.get("settings"),
+            hass, items, mode=call.data.get("mode", "dry"), settings=settings,
             wash=wash, context=call.context, vacuums=call.data.get("vacuums"),
         )
 
     async def _handle_plan(call: ServiceCall) -> dict[str, Any]:
-        items, plan, _ = await _build(call)
+        items, plan, _, _ = await _build(call)
         return {"plan": plan, "tasks": items}
 
     async def _handle_edit_job(call: ServiceCall) -> dict[str, Any]:
@@ -1978,15 +2075,16 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
             if not add:
                 raise HomeAssistantError("anyvac.edit_job: no job is running")
             planner, coord = _planner()
+            settings = _call_settings("edit_job", planner, coord, call)
             items, plan = planner.build_tasks(
                 rooms=add, mode=call.data.get("mode") or "dry", pin=call.data.get("pin") or coord.room_pins or None,
-                settings=call.data.get("settings"), vacuums=call.data.get("vacuums"),
+                settings=settings, vacuums=call.data.get("vacuums"),
             )
             if not items:
                 raise HomeAssistantError(f"anyvac.edit_job: no capable vacuum for {add}")
             wash = {it["duid"]: planner.wash_info(it["duid"]) for it in items}
             runner = await _start_job(
-                hass, items, mode=call.data.get("mode") or "dry", settings=call.data.get("settings"),
+                hass, items, mode=call.data.get("mode") or "dry", settings=settings,
                 wash=wash, context=call.context, vacuums=call.data.get("vacuums"),
             )
             return {"job_id": runner.job_id, "added": [it["id"] for it in items]}
@@ -2005,6 +2103,8 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
                 out["retried"] += job.retry(str(room), None if not mode or mode == "both" else mode)
             if add:
                 planner, coord = _planner()
+                if call.data.get("preset"):
+                    settings = _call_settings("edit_job", planner, coord, call)
                 busy = {(r, it["kind"]) for it in job.items() if it["state"] not in ("removed",) for r in it.get("rooms") or []}
                 # A new room joins the queue of the robot the planner picks,
                 # behind what it already has; the wet pass is gated as usual.
@@ -2903,6 +3003,8 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
         (SERVICE_SELECT_ROOMS, _handle_select_rooms, SELECT_ROOMS_SCHEMA, SupportsResponse.NONE),
         (SERVICE_PIN_ROOM, _handle_pin_room, PIN_ROOM_SCHEMA, SupportsResponse.NONE),
         (SERVICE_SET_VACUUM_ROLE, _handle_set_vacuum_role, SET_VACUUM_ROLE_SCHEMA, SupportsResponse.NONE),
+        (SERVICE_SET_PRESETS, _handle_set_presets, SET_PRESETS_SCHEMA, SupportsResponse.NONE),
+        (SERVICE_SELECT_PRESET, _handle_select_preset, SELECT_PRESET_SCHEMA, SupportsResponse.NONE),
         (SERVICE_SET_LAYERS, _handle_set_layers, SET_LAYERS_SCHEMA, SupportsResponse.NONE),
         (SERVICE_SET_FLOORPLAN_SEAT, _handle_set_floorplan_seat, SET_FLOORPLAN_SEAT_SCHEMA, SupportsResponse.NONE),
         (SERVICE_RESET_LEARNING, _handle_reset_learning, RESET_LEARNING_SCHEMA, SupportsResponse.NONE),

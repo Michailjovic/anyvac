@@ -71,4 +71,5 @@ STORE_KEYS: tuple[str, ...] = (
     "battery",
     "wash",
     "vacuum_roles",
+    "presets",
 )

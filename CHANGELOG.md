@@ -6,6 +6,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.67.0] - 2026-11-28
+
+- **Setting presets live in the integration.** Corridor + Bedroom started from
+  a Room Card (field 2026-11-28) ran with the robots' firmware settings — S7 in
+  quiet, S8 mopping with the suction on, S6 one pass: a call without
+  `settings` sent no suction, no mop mode and `repeat: 1`, and only the AnyVac
+  card knew the presets.
+  - Each vacuum has up to 8 presets `{id, label, icon?, fan_speed?, mop_mode?,
+    mop_intensity?, repeat? (1–3)}` and a chosen one, stored in
+    `.storage/anyvac_presets`. New services `anyvac.set_presets {vacuum,
+    presets, active?}` (replaces the list; the choice stays while that preset
+    is there, else the first) and `anyvac.select_preset {vacuum, preset}` (id
+    or label). The choice is shared by every dashboard and caller.
+  - The planner uses the chosen preset for every vacuum and pass that the call
+    has no `settings` entry for: suction and passes always, mop mode and
+    intensity on a wet pass (a dry pass still forces the water off). An
+    explicit `settings` entry still wins.
+  - `anyvac.clean`, `anyvac.plan` and `anyvac.edit_job` take `preset`: a name
+    or id for every vacuum that has it, or `{vacuum: preset}`. It is resolved
+    into the job's settings, so a room added later runs with it too. A name no
+    vacuum has is an error; a chosen preset that sets nothing sends nothing
+    (no fall-back to the chosen one).
+  - The map sensor publishes `presets`, `preset_active` and `presets_set` (the
+    card uploads its old config only while this is false).
+  - `job_progress.queues[*].items[*]` carry `repeat` and `fan_speed`, so a
+    running job shows how many passes each room gets.
+  - New module `presets.py` (normalize, find, chosen, settings of a pass).
+  - Tests: `test_presets.py` (8; the field case and two others fail with the
+    planner's fall-back switched off). 637 tests.
+
 ## [1.66.0] - 2026-11-28
 
 - **Vacuum roles: the planner's default, for every caller.** `anyvac.clean

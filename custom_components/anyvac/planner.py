@@ -22,6 +22,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from . import battery as batterymod
+from . import presets as presetsmod
 from . import roles as rolesmod
 from .const import ROBOROCK_DOMAIN
 
@@ -891,12 +892,15 @@ class CleanPlanner:
         resolved the same way pins/vacuum-restrictions are (duid or any entity id
         of the device)."""
         kind_settings = (settings or {}).get(kind)
-        if not isinstance(kind_settings, dict):
-            return {}
-        for ref, s in kind_settings.items():
-            if isinstance(s, dict) and self._resolve_duid(str(ref)) == duid:
-                return s
-        return {}
+        if isinstance(kind_settings, dict):
+            for ref, s in kind_settings.items():
+                if isinstance(s, dict) and self._resolve_duid(str(ref)) == duid:
+                    return s
+        # No entry for this vacuum and pass: its chosen preset (presets.py,
+        # 1.67.0) — what the AnyVac card used to send, now for every caller.
+        # getattr: test doubles of the coordinator have no presets.
+        active = getattr(self.coord, "active_preset", None)
+        return presetsmod.settings_for(active(duid) if callable(active) else None, kind)
 
     def _settings_calls(
         self, duid: str, kind: str, settings: dict[str, Any]
