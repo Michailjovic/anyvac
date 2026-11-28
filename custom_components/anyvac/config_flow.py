@@ -4,8 +4,11 @@ AnyVac needs no credentials of its own — it reads data from the already
 configured Roborock integration. The setup flow is therefore a single
 confirmation step and only one instance is allowed.
 
-The options flow carries a single opt-in: whether to keep publishing the legacy
-mm-space path attributes (see ``OPT_EXPOSE_LEGACY_MM``).
+The options flow carries the opt-ins (legacy mm attributes, live position) and,
+since 1.66.0, the role of each vacuum (roles.py). Roles are not config entry
+options: they live in the integration's own store (the same one
+``anyvac.set_vacuum_role`` writes), so the card and this form never disagree
+and changing a role does not reload the integration.
 """
 
 from __future__ import annotations
@@ -21,6 +24,12 @@ from homeassistant.config_entries import (
     OptionsFlow,
 )
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import section
+from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+)
 
 from .const import (
     DEFAULT_EXPOSE_LEGACY_MM,
@@ -29,6 +38,10 @@ from .const import (
     OPT_EXPOSE_LEGACY_MM,
     OPT_LIVE_DIFF,
 )
+from .planner import vacuum_entity_for_duid
+from .roles import ROLES
+
+ROLES_SECTION = "vacuum_roles"
 
 
 class AnyVacConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -56,16 +69,52 @@ class AnyVacConfigFlow(ConfigFlow, domain=DOMAIN):
 class AnyVacOptionsFlow(OptionsFlow):
     """Options for AnyVac."""
 
+    def _vacuums(self) -> dict[str, str]:
+        """{vacuum entity_id: duid} of the vacuums AnyVac knows right now."""
+        coord = getattr(self.config_entry, "runtime_data", None)
+        out: dict[str, str] = {}
+        for duid in (getattr(coord, "data", None) or {}):
+            ent = vacuum_entity_for_duid(self.hass, duid)
+            if ent:
+                out[ent] = duid
+        return dict(sorted(out.items()))
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Manage the options."""
+        coord = getattr(self.config_entry, "runtime_data", None)
+        vacuums = self._vacuums()
         if user_input is not None:
+            roles = user_input.pop(ROLES_SECTION, None) or {}
+            for ent, role in roles.items():
+                duid = vacuums.get(ent)
+                if duid and role in ROLES and coord is not None:
+                    coord.set_vacuum_role(duid, role)
             return self.async_create_entry(title="", data=user_input)
+        fields: dict[Any, Any] = {}
+        if vacuums and coord is not None:
+            selector = SelectSelector(
+                SelectSelectorConfig(
+                    options=list(ROLES),
+                    mode=SelectSelectorMode.DROPDOWN,
+                    translation_key="vacuum_role",
+                )
+            )
+            fields[vol.Required(ROLES_SECTION)] = section(
+                vol.Schema(
+                    {
+                        vol.Required(ent, default=coord.vacuum_role(duid)): selector
+                        for ent, duid in vacuums.items()
+                    }
+                ),
+                {"collapsed": False},
+            )
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
                 {
+                    **fields,
                     vol.Optional(
                         OPT_EXPOSE_LEGACY_MM,
                         default=self.config_entry.options.get(

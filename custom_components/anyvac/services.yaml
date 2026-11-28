@@ -33,8 +33,9 @@ clean:
       description: >-
         Restrict which vacuums may be used. Either a flat list of vacuum
         entity_ids/duids (applies to both passes), or an object with
-        separate `dry`/`wet` lists. Omit to allow every vacuum the
-        integration knows about.
+        separate `dry`/`wet` lists. Omit to use each vacuum's role
+        (`anyvac.set_vacuum_role`; `auto` = what its hardware can do).
+        Given, it wins over the roles.
       example: '{"dry": ["vacuum.s6_kitchen"], "wet": ["vacuum.s8_maxv_ultra"]}'
       selector:
         object:
@@ -566,6 +567,35 @@ pin_room:
       selector:
         entity:
           domain: vacuum
+
+set_vacuum_role:
+  name: Set vacuum role
+  description: >-
+    Which passes the planner gives this vacuum when `anyvac.clean` /
+    `anyvac.plan` is called without `vacuums` — the same plan for every
+    card, automation or voice assistant. A role never makes a vacuum do a
+    pass its hardware cannot; an explicit `vacuums` or a pin still wins.
+  fields:
+    vacuum:
+      name: Vacuum
+      description: Vacuum entity_id or duid.
+      required: true
+      selector:
+        entity:
+          domain: vacuum
+    role:
+      name: Role
+      description: >-
+        `dry` = vacuuming only, `wet` = mopping only, `both` = either pass,
+        `auto` = what the hardware can do (the default).
+      required: true
+      selector:
+        select:
+          options:
+            - auto
+            - dry
+            - wet
+            - both
 
 set_layers:
   name: Set map layers

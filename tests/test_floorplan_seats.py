@@ -1476,6 +1476,9 @@ class _FakeCoordinatorForSensor:
     def live_stats_for(self, duid: str) -> None:
         return None
 
+    def role_attrs(self, duid: str) -> dict[str, Any]:  # 1.66.0: vacuum role
+        return {"role": "auto", "role_set": False, "role_effective": {"dry": True, "wet": False}}
+
 
 def test_sensor_publishes_floorplan_seats() -> None:
     """`AnyVacMapSensor.extra_state_attributes` passes `floorplan_seats`

@@ -21,6 +21,12 @@
         "data_description": {
           "expose_legacy_mm_attributes": "Vrátí na senzor mapy pole trasy z verzí před v2 v milimetrech (path, mop_path, path_dry, path_wet). Karta AnyVac je nepoužívá – čte atributy v pixelech – a přidávají zhruba 220 KB na vysavač do každé 30sekundové aktualizace posílané do prohlížeče. Zapni jen pokud tyto atributy čtou tvoje vlastní automatizace nebo šablony.",
           "live_position_local": "Během úklidu se vysavače každých pár sekund ptá přes lokální spojení na polohu a nejnovější část stopy, takže se mapa hýbe i mezi 30sekundovými aktualizacemi oficiální integrace. Nepoužívá cloud. Vypni, pokud se vysavač s tím chová špatně."
+        },
+        "sections": {
+          "vacuum_roles": {
+            "name": "Role vysavačů",
+            "description": "Které průchody plánovač dá kterému vysavači, když se úklid spustí bez určení vysavačů (jiná karta, automatizace, hlasový asistent, karta AnyVac). Role nikdy nedá vysavači průchod, který hardware neumí."
+          }
         }
       }
     }
@@ -40,7 +46,7 @@
         },
         "vacuums": {
           "name": "Vysavače",
-          "description": "Omezení, které vysavače smí být použity. Seznam entit/duid, nebo objekt s oddělenými seznamy dry/wet."
+          "description": "Omezení, které vysavače smí být použity (seznam entit/duid, nebo objekt s oddělenými seznamy dry/wet). Bez něj platí role vysavačů (anyvac.set_vacuum_role); zadané vyhrává nad rolemi."
         },
         "pin": {
           "name": "Přepsání připnutí",
@@ -70,7 +76,7 @@
         },
         "vacuums": {
           "name": "Vysavače",
-          "description": "Omezení vysavačů – stejný tvar jako u anyvac.clean."
+          "description": "Omezení, které vysavače smí být použity (seznam entit/duid, nebo objekt s oddělenými seznamy dry/wet). Bez něj platí role vysavačů (anyvac.set_vacuum_role); zadané vyhrává nad rolemi."
         },
         "pin": {
           "name": "Přepsání připnutí",
@@ -474,6 +480,30 @@
           "name": "Název",
           "description": "Název bodu, jedinečný pro vysavač (max. 40 znaků)."
         }
+      }
+    },
+    "set_vacuum_role": {
+      "name": "Nastavit roli vysavače",
+      "description": "Které průchody plánovač dá tomuto vysavači, když se anyvac.clean / anyvac.plan zavolá bez vysavačů — stejný plán pro každou kartu, automatizaci i hlasového asistenta. Role nikdy nedá průchod, který hardware neumí; explicitní vysavače nebo připnutí vyhrávají.",
+      "fields": {
+        "vacuum": {
+          "name": "Vysavač",
+          "description": "Entita vysavače nebo duid."
+        },
+        "role": {
+          "name": "Role",
+          "description": "dry = jen vysávání, wet = jen mopování, both = obojí, auto = co umí hardware (výchozí)."
+        }
+      }
+    }
+  },
+  "selector": {
+    "vacuum_role": {
+      "options": {
+        "auto": "Automaticky (co umí hardware)",
+        "dry": "Sucho (jen vysávání)",
+        "wet": "Mokro (jen mopování)",
+        "both": "Obojí (sucho i mokro)"
       }
     }
   }

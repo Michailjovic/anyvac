@@ -22,6 +22,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from . import battery as batterymod
+from . import roles as rolesmod
 from .const import ROBOROCK_DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -432,10 +433,16 @@ class CleanPlanner:
 
     def _capable(self, duid: str, kind: str) -> bool:
         """Intrinsic capability: everyone vacuums; wet needs an electronic water box."""
-        if kind == "dry":
-            return True
-        sig = (self.devices[duid].data.get("mop_signal")) or {}
-        return sig.get("water_box_mode") is not None or bool(sig.get("water_mode_name"))
+        return rolesmod.capable(self.devices[duid].data, kind)
+
+    def _role(self, duid: str) -> str:
+        """The user's role for the vacuum (`anyvac.set_vacuum_role`), `auto` when
+        none is set. getattr: test doubles of the coordinator have no roles."""
+        roles = getattr(self.coord, "vacuum_roles", None) or {}
+        return roles.get(duid) or rolesmod.DEFAULT_ROLE
+
+    def _role_allows(self, duid: str, kind: str) -> bool:
+        return rolesmod.role_allows(self._role(duid), kind)
 
     # -- room ownership (exact name first, then home_room_id pairing) ----------------
 
@@ -516,21 +523,31 @@ class CleanPlanner:
             return ref
         return self.duid_of_entity.get(ref) or duid_for_entity(self.hass, ref)
 
-    def _allowed(self, kind: str, vacuums: Any) -> set[str]:
-        """Apply the optional vacuum restriction (flat list or {dry: [], wet: []})."""
+    def _explicit(self, kind: str, vacuums: Any) -> set[str] | None:
+        """The call's own vacuum restriction for the pass (flat list or
+        {dry: [], wet: []}); None when the call has none for it."""
         refs: list[str] | None = None
         if isinstance(vacuums, dict):
             refs = vacuums.get(kind)
         elif isinstance(vacuums, list) and vacuums:
             refs = vacuums
         if not refs:
-            return set(self.devices)
+            return None
         out: set[str] = set()
         for ref in refs:
             duid = self._resolve_duid(str(ref))
             if duid:
                 out.add(duid)
         return out
+
+    def _allowed(self, kind: str, vacuums: Any) -> set[str]:
+        """Who may take the pass: the call's explicit `vacuums` when it has
+        them for this pass, otherwise every vacuum whose role permits it
+        (roles.py; `auto` permits both, the hardware check follows)."""
+        explicit = self._explicit(kind, vacuums)
+        if explicit is not None:
+            return explicit
+        return {d for d in self.devices if self._role_allows(d, kind)}
 
     # -- assignment ----------------------------------------------------------------
 
@@ -564,6 +581,13 @@ class CleanPlanner:
         room falls back to normal assignment. Returns (assignment, unassigned)."""
         allowed = self._allowed(kind, vacuums)
         cands = [d for d in self.devices if d in allowed and self._capable(d, kind)]
+        # A pin wins over the role (like an explicit `vacuums`), never over the
+        # call's own `vacuums` or the hardware.
+        explicit = self._explicit(kind, vacuums)
+        pin_pool = {
+            d for d in self.devices
+            if (explicit is None or d in explicit) and self._capable(d, kind)
+        }
         # For the order search (docs/53): who else could take a room, and
         # which rooms the user pinned (those never change robot).
         if not hasattr(self, "_search_cands"):
@@ -584,7 +608,7 @@ class CleanPlanner:
             pref = pins.get(room)
             if pref:
                 pduid = self._resolve_duid(str(pref))
-                if pduid and pduid in cands and self._duid_owns_room(pduid, room):
+                if pduid and pduid in pin_pool and self._duid_owns_room(pduid, room):
                     owners = [pduid]
                     self._search_pinned[kind].add(room)
                 else:

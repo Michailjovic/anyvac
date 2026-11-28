@@ -11,6 +11,8 @@ Public command interface for the card (and automations):
 - ``anyvac.goto``       — pin & go; click as PERCENT of the map image, mm math here.
 - ``anyvac.zone_clean`` — zone clean; corners as percent, mm math here.
 - ``anyvac.cancel``     — tear down running jobs and send the started robots home.
+- ``anyvac.set_vacuum_role`` — the vacuum's role (dry / wet / both / auto), the
+  planner's default when a call has no ``vacuums`` (roles.py, 1.66.0).
 - ``anyvac.select_rooms`` / ``anyvac.pin_room`` / ``anyvac.set_layers`` /
   ``anyvac.reset_learning`` — state. (``anyvac.set_room_sequence`` was removed in
   1.60.0: room-by-room jobs choose their own order; a batch dispatch reads the
@@ -78,12 +80,14 @@ from . import livediff, localprobe
 from . import reach as reachmod
 from .const import DOMAIN
 from .jobrunner import JobRunner, _active_jobs as _runner_jobs
+from . import roles as rolesmod
 from .planner import CleanPlanner, duid_for_entity, vacuum_entity_for_duid
 
 _LOGGER = logging.getLogger(__name__)
 
 SERVICE_SELECT_ROOMS = "select_rooms"
 SERVICE_PIN_ROOM = "pin_room"
+SERVICE_SET_VACUUM_ROLE = "set_vacuum_role"
 SERVICE_SET_LAYERS = "set_layers"
 SERVICE_RESET_LEARNING = "reset_learning"
 SERVICE_CLEAN = "clean"
@@ -142,6 +146,7 @@ ALL_SERVICES = (
     SERVICE_REMOVE_SERVICE_POINT,
     SERVICE_GO_TO_SERVICE_POINT,
     SERVICE_PIN_ROOM,
+    SERVICE_SET_VACUUM_ROLE,
     SERVICE_SET_LAYERS,
     SERVICE_EDIT_JOB,
     SERVICE_RESET_LEARNING,
@@ -186,6 +191,13 @@ PIN_ROOM_SCHEMA = vol.Schema(
         vol.Optional("kind"): vol.In(["dry", "wet"]),
         # Vacuum entity_id or duid; omitted/empty = unpin (see "kind").
         vol.Optional("vacuum"): vol.Any(str, None),
+    }
+)
+SET_VACUUM_ROLE_SCHEMA = vol.Schema(
+    {
+        # Vacuum entity_id (any of its entities) or duid.
+        vol.Required("vacuum"): str,
+        vol.Required("role"): vol.In(list(rolesmod.ROLES)),
     }
 )
 SET_LAYERS_SCHEMA = vol.Schema(
@@ -1865,6 +1877,13 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
                 call.data["room"], call.data.get("vacuum"), call.data.get("kind")
             )
 
+    async def _handle_set_vacuum_role(call: ServiceCall) -> None:
+        ref = str(call.data["vacuum"])
+        duid = ref if any(ref in (c.data or {}) for c in _coordinators(hass)) else duid_for_entity(hass, ref)
+        if not duid:
+            raise HomeAssistantError(f"anyvac.set_vacuum_role: unknown vacuum {ref}")
+        _coordinator_for(hass, duid).set_vacuum_role(duid, call.data["role"])
+
     async def _handle_set_layers(call: ServiceCall) -> None:
         for coord in _coordinators(hass):
             coord.set_layers(call.data.get("dry"), call.data.get("wet"))
@@ -2883,6 +2902,7 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
     registrations: list[tuple[str, Any, vol.Schema, SupportsResponse]] = [
         (SERVICE_SELECT_ROOMS, _handle_select_rooms, SELECT_ROOMS_SCHEMA, SupportsResponse.NONE),
         (SERVICE_PIN_ROOM, _handle_pin_room, PIN_ROOM_SCHEMA, SupportsResponse.NONE),
+        (SERVICE_SET_VACUUM_ROLE, _handle_set_vacuum_role, SET_VACUUM_ROLE_SCHEMA, SupportsResponse.NONE),
         (SERVICE_SET_LAYERS, _handle_set_layers, SET_LAYERS_SCHEMA, SupportsResponse.NONE),
         (SERVICE_SET_FLOORPLAN_SEAT, _handle_set_floorplan_seat, SET_FLOORPLAN_SEAT_SCHEMA, SupportsResponse.NONE),
         (SERVICE_RESET_LEARNING, _handle_reset_learning, RESET_LEARNING_SCHEMA, SupportsResponse.NONE),

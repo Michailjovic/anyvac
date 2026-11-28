@@ -40,6 +40,7 @@ from homeassistant.util import dt as dt_util
 from . import coverage as covmod
 from . import homeframe, livediff, localchannel
 from . import reach as reachmod
+from . import roles as rolesmod
 from . import battery as batterymod
 from . import transit as transitmod
 from .const import (
@@ -1389,6 +1390,12 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # once that pass of the room actually finishes. Persisted across restarts.
         self._pins_store: Store = Store(hass, 1, f"{DOMAIN}_room_pins")
         self._room_pins: dict[str, dict[str, str]] = {}
+        # Vacuum roles (roles.py, 1.66.0): {duid: "auto"/"dry"/"wet"/"both"},
+        # the planner's default candidates when a call has no `vacuums`. A duid
+        # with an entry was set by the user (even to "auto"); the card uploads
+        # its old `clean_type` config only for a vacuum without one. Persisted.
+        self._roles_store: Store = Store(hass, 1, f"{DOMAIN}_vacuum_roles")
+        self._vacuum_roles: dict[str, str] = {}
         # Room cleaning sequence (docs/19): the order configured in the Roborock app,
         # which is dominant regardless of what order HA sends segment ids in — the
         # firmware always visits rooms in this order (confirmed in the field across
@@ -2361,6 +2368,38 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                 if not kinds:
                     self._room_pins.pop(room, None)
         self._delay_save(self._pins_store, lambda: dict(self._room_pins), 2)
+        self.async_update_listeners()
+
+    @property
+    def vacuum_roles(self) -> dict[str, str]:
+        """{duid: role} the user set (roles.py); a duid absent = `auto`, never set."""
+        return dict(getattr(self, "_vacuum_roles", None) or {})
+
+    def vacuum_role(self, duid: str) -> str:
+        return self.vacuum_roles.get(duid) or rolesmod.DEFAULT_ROLE
+
+    def role_attrs(self, duid: str) -> dict[str, Any]:
+        """What the map sensor publishes: the role, whether the user set it, and
+        the passes the planner will give this vacuum without `vacuums`."""
+        device = (self.data or {}).get(duid)
+        role = self.vacuum_role(duid)
+        return {
+            "role": role,
+            "role_set": duid in self.vacuum_roles,
+            "role_effective": rolesmod.effective(role, device.data if device else None),
+        }
+
+    def set_vacuum_role(self, duid: str, role: str) -> None:
+        """Set a vacuum's role (anyvac.set_vacuum_role, options flow). Stored even
+        for `auto`, so a card knows the role was chosen and does not migrate."""
+        if role not in rolesmod.ROLES:
+            raise ValueError(f"unknown role {role!r}")
+        if not hasattr(self, "_vacuum_roles"):
+            self._vacuum_roles = {}
+        if self._vacuum_roles.get(duid) == role:
+            return
+        self._vacuum_roles[duid] = role
+        self._delay_save(self._roles_store, lambda: dict(self._vacuum_roles), 1)
         self.async_update_listeners()
 
     @property
@@ -3867,6 +3906,12 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                 if kinds:
                     migrated[str(k)] = kinds
             self._room_pins = migrated
+        roles_store = getattr(self, "_roles_store", None)  # absent in __new__-built test doubles
+        roles = await roles_store.async_load() if roles_store else None
+        if isinstance(roles, dict):
+            self._vacuum_roles = {
+                str(d): str(r) for d, r in roles.items() if str(r) in rolesmod.ROLES
+            }
         lay = await self._layers_store.async_load()
         if isinstance(lay, dict):
             self._view_layers = {

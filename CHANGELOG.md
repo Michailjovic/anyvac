@@ -6,6 +6,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.66.0] - 2026-11-28
+
+- **Vacuum roles: the planner's default, for every caller.** `anyvac.clean
+  {rooms: ["Bedroom"], mode: "both"}` without `vacuums` gave both passes to
+  S8: the planner only knew what the hardware can do (`mop_signal`), while
+  the roles (S6 and S7 vacuum, S8 mops) lived in the AnyVac card's config and
+  reached the planner only as the card's `vacuums`. Room Card, automations
+  and voice assistants got a different plan than the card.
+  - Each vacuum has a role `dry` / `wet` / `both` / `auto` (default `auto` =
+    the behaviour from before: what the hardware can do), stored in
+    `.storage/anyvac_vacuum_roles`. Set with the new service
+    `anyvac.set_vacuum_role {vacuum, role}` or in the options (new section
+    "Vacuum roles", one choice per vacuum; written to the same store, not to
+    the entry's options, so a role change does not reload AnyVac).
+  - Without `vacuums` the planner's candidates for a pass are the vacuums
+    whose role permits it AND whose hardware can do it. An explicit `vacuums`
+    still wins, as does a `pin` (a pin never wins over the hardware or over
+    the call's own `vacuums`). The wet pass is gated on the dry pass of the
+    room as before. A room added to a running job without `vacuums` follows
+    the roles too.
+  - The map sensor publishes `role`, `role_set` (the user chose it — the card
+    uploads its old `clean_type` config only while this is false) and
+    `role_effective` (`{dry, wet}` the planner will use).
+  - New module `roles.py` holds the one rule (role AND hardware); the planner's
+    `_capable` uses it.
+  - Tests: `test_planner_roles.py` (the acceptance case S6 = dry, S7 = dry,
+    S8 = wet → dry S6/S7, wet S8; 4 of them fail with the roles switched off),
+    `test_options_vacuum_roles.py` (form serializes through `probatio` like
+    HA's API, the submit writes the store and not the options). 629 tests.
+
 ## [1.65.4] - 2026-11-27
 
 - **S7 vacuumed the Bedroom with the mop down and the water on.** Its

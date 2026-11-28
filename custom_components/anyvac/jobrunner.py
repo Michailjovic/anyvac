@@ -138,9 +138,10 @@ class JobRunner:
         self.started_at = started_at or dt_util.utcnow()
         self.mode = mode
         self.settings = settings or {}
-        # The `vacuums` limit of the call that started the job (roles of the
-        # card: dry = S6 + S7, wet = S8). A room added later keeps to it
+        # The `vacuums` limit of the call that started the job, if it had one
         # (field 2026-11-27: an added Bedroom went dry to S8 and wet to S7).
+        # A room added later keeps to it; without one the vacuum roles apply
+        # (roles.py, 1.66.0), the same as for the start.
         self.vacuums = vacuums
         self.warnings: list[str] = []
         self.queues: dict[str, dict[str, Any]] = {}
