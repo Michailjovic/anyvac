@@ -89,12 +89,12 @@ async def test_by_time_washing_chains_until_the_interval(monkeypatch) -> None:
         item("s8", "vacuum.s8", "wet", "A", 1),
         item("s8", "vacuum.s8", "wet", "B", 2),
         item("s8", "vacuum.s8", "wet", "C", 3),
-    ], wash={"s8": {"mode": "time", "interval_min": 8, "mop_min_since_wash": 0.0}})
+    ], wash={"s8": {"mode": "time", "interval_min": 12, "mop_min_since_wash": 0.0}})
     await rig.poll()
-    await rig.finish_room(s8, ["A"])  # 5 min mopped < 8
+    await rig.finish_room(s8, ["A"])  # 5 min mopped, + B's 5 = 10 < 12
     assert rig.hass.services.sent("vacuum.s8") == [[1], [2]]
     await rig.poll()
-    await rig.finish_room(s8, ["B"])  # 10 min >= 8: dock and wash first
+    await rig.finish_room(s8, ["B"])  # 10 + C's 5 >= 12: dock and wash first
     assert rig.hass.services.sent("vacuum.s8") == [[1], [2]]
     await rig.dock(s8, washed=True)
     assert rig.hass.services.sent("vacuum.s8") == [[1], [2], [3]]

@@ -71,6 +71,14 @@ _LOGGER = logging.getLogger(__name__)
 # this low, which is the firmware's own trip home to recharge mid-task
 # (it returns at 20 %).
 LOW_BATTERY_RETURN_PCT = 25
+# A turn home within this many minutes of the dock's wash interval (by-time
+# wash mode) is the firmware's mid-task mop wash, not the end of the task: the
+# S8 drove home in the middle of Bathroom at 15.2 min of mopping (interval
+# 15 min), washed and finished the room on its own (field 2026-12-10).
+MID_WASH_SLACK_MIN = 1.5
+# Snapshots further apart than this do not add to the mopping time (a gap is
+# not evidence of mopping).
+MOP_COUNT_GAP_MAX_MIN = 2.0
 # How long the app room order read from the robot stays valid (docs/52 O1).
 APP_SEQUENCE_TTL_S = 3600
 
@@ -1330,6 +1338,14 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         self._pending_saves: dict[Store, Callable[[], Any]] = {}
         # duid -> has the mop mopped since its last wash (None = not seen yet).
         self._mop_dirty: dict[str, bool] = {}
+        # duid -> [minutes the mop was down in a cleaning state since its last
+        # wash (None = no wash seen yet), time of the last update]. The
+        # firmware's wash interval counts TASK time, transit inside the task
+        # included, across chained tasks (field 2026-12-10).
+        self._mop_since_wash: dict[str, list[Any]] = {}
+        # duid -> a turn home read as the firmware's mid-task mop wash: the task
+        # stays open (`_track_and_emit`).
+        self._mid_wash: dict[str, bool] = {}
         self._store: Store = Store(hass, 1, f"{DOMAIN}_room_history")
         # Read once at construction: `__init__.py` reloads the entry on an
         # options change (`async_update_listener`), so a new coordinator picks
@@ -3470,6 +3486,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         state = device.data.get("status_state")
         prev_state = self._prev_state.get(duid)
         self._prev_state[duid] = state
+        mid_wash = self.__dict__.setdefault("_mid_wash", {})
         if cleaning and not was:
             # RUN vs SORTIE (docs/36): a later sortie of the same job (the robot
             # docked to wash, then got its next room) keeps the drawn trace;
@@ -3523,14 +3540,26 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                 self._session_rooms.setdefault(duid, set()).add(room)
             self._capture_signal(device)
             battery = device.data.get("battery")
+            if state in ACTIVE_CLEAN_STATES and mid_wash.pop(duid, None):
+                _LOGGER.info("AnyVac: %s resumed its task after the mop wash", device.name)
             if (
                 self._task_open.get(duid)
                 and state == "returning_home"
                 and prev_state != "returning_home"
                 and not (isinstance(battery, (int, float)) and battery <= LOW_BATTERY_RETURN_PCT)
             ):
-                self._close_task(device)
+                if self._mid_wash_expected(device):
+                    mid_wash[duid] = True
+                    _LOGGER.info(
+                        "AnyVac: %s turns home at %.1f min of mopping (wash every %s min) "
+                        "— a mid-task wash, the task stays open",
+                        device.name, device.data.get("mop_min_since_wash") or 0,
+                        (device.data.get("dock_status") or {}).get("wash_interval_min"),
+                    )
+                else:
+                    self._close_task(device)
         elif was:
+            mid_wash.pop(duid, None)
             if self._task_open.get(duid):
                 self._close_task(device)
             if duid not in self._job_rooms:
@@ -3538,6 +3567,22 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                 if event is not None:
                     self.hass.bus.async_fire(f"{DOMAIN}_run_finished", event)
         self._was_cleaning[duid] = cleaning
+
+    def _mid_wash_expected(self, device: AnyVacDevice) -> bool:
+        """Is this turn home the firmware's own mop wash in the middle of the
+        task? Only for a by-time wash interval (the dirt-sensing mode gives no
+        signal) and a mop that has mopped up to the interval."""
+        data = device.data
+        dock = data.get("dock_status") or {}
+        interval = dock.get("wash_interval_min")
+        if not isinstance(interval, (int, float)) or interval <= 0:
+            return False
+        if dock.get("smart_wash_enabled") is not False:
+            return False
+        if not data.get("mop_dirty"):
+            return False
+        mins = data.get("mop_min_since_wash")
+        return isinstance(mins, (int, float)) and mins >= interval - MID_WASH_SLACK_MIN
 
     def _begin_task(self, device: AnyVacDevice) -> None:
         duid = device.duid
@@ -3584,7 +3629,10 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # home: S7 MaxV's map with the room's last seconds came after the
         # state change (field 2026-11-25, Bathroom read 71 %). A robot that
         # already stopped (`in_cleaning` fell) is learned now.
-        self._harvest_pending[duid] = {"at": dt_util.utcnow(), "polls": 0, "event": event}
+        self._harvest_pending[duid] = {
+            "at": dt_util.utcnow(), "polls": 0, "event": event,
+            "job": duid in self._job_rooms,
+        }
         if not device.data.get("in_cleaning"):
             self._harvest_now(device)
 
@@ -3610,7 +3658,11 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         calibrated = self._harvest_run(device)
         if calibrated:
             event["calibrated"] = calibrated
-        if duid not in self._job_rooms:
+        # A job task stays a job task: its harvest can come after the job
+        # ended (the robot chained on into a task of its own) — re-firing it as
+        # a run without a job doubled `run_finished` (field 2026-12-10).
+        in_job = pend["job"] if "job" in pend else duid in self._job_rooms
+        if not in_job:
             if device.data.get("in_cleaning"):
                 self._task_last[duid] = event  # `run_finished` once it docks
             else:
@@ -5388,6 +5440,24 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     and data.get("status_state") not in ("returning_home", "docking", "charging", "charging_complete", "idle", "paused"):
                 dirty[duid] = True
             data["mop_dirty"] = dirty.get(duid)
+        since = getattr(self, "_mop_since_wash", None) if self is not None else None
+        if isinstance(since, dict):
+            t_now = dt_util.utcnow()
+            prev = since.get(duid)
+            mins = prev[0] if prev else None
+            state_now = data.get("status_state")
+            if state_now in WASH_STATES:
+                mins = 0.0
+            elif (
+                prev is not None and mins is not None and data.get("in_cleaning")
+                and data["clean_type"] == "wet" and not data.get("water_off")
+                and state_now in ACTIVE_CLEAN_STATES
+            ):
+                step = (t_now - prev[1]).total_seconds() / 60
+                if 0 < step <= MOP_COUNT_GAP_MAX_MIN:
+                    mins += step
+            since[duid] = [mins, t_now]
+            data["mop_min_since_wash"] = None if mins is None else round(mins, 2)
         slug = getattr(coord, "duid_slug", None) or duid
         name = getattr(getattr(coord, "device", None), "name", None) or slug
         return AnyVacDevice(duid=duid, slug=slug, name=name, data=data)

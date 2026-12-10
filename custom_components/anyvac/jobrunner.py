@@ -389,8 +389,15 @@ class JobRunner:
             wash = q.get("wash") or {}
             mode = wash.get("mode")
             interval = wash.get("interval_min")
-            since = float(wash.get("mop_min_since_wash") or 0.0)
-            if mode == "room" or (mode == "unknown") or (mode == "time" and interval and since >= interval):
+            # The coordinator counts what the firmware counts — task time with
+            # the mop down, transit included. Our per-room results count only
+            # the time in the room and fell 7 min short (field 2026-12-10).
+            live = dd.get("mop_min_since_wash")
+            since = float(live if isinstance(live, (int, float)) else (wash.get("mop_min_since_wash") or 0.0))
+            # A room that would run past the interval gets the wash first, at
+            # the dock — not in its middle (the firmware drives home mid-room).
+            ahead = since + float(it.get("est_min") or 0.0)
+            if mode == "room" or (mode == "unknown") or (mode == "time" and interval and ahead >= interval):
                 return "washing"
         battery = dd.get("battery")
         if docked and isinstance(battery, (int, float)) and battery < MIN_START_BATTERY:
@@ -441,9 +448,24 @@ class JobRunner:
         # Taken before the call — `dd` is the live device data.
         before_targets = sorted(int(x) for x in dd.get("target_segments") or [])
         before_state = dd.get("status_state")
+        from_dock = self._docked(dd)
+        battery = dd.get("battery")
         await self._apply_settings(it)
         for coord in _coordinators(self.hass):
             coord.set_task_item(duid, set(it.get("rooms") or []))
+        # The item counts as sent BEFORE the call returns: on its way home the
+        # S8 takes the task within a second, yet the blocking `send_command`
+        # returns ~11 s later (field 2026-12-10: called 08:24:07.5, robot
+        # cleaning 08:24:08.1 with fan reset to balanced, call back 08:24:18.8).
+        # The settings guard (`_on_entity_change`) watches only a sent/active
+        # item, so it sat blind through the whole firmware reset window.
+        prev = it["state"]
+        self._guard_hits.pop(it["id"], None)
+        it["state"] = "sent"
+        it["sent_at"] = _iso(dt_util.utcnow())
+        it["sent_from_dock"] = from_dock
+        it["sent_targets"] = before_targets
+        it["sent_state"] = before_state
         try:
             await self.hass.services.async_call(
                 "vacuum",
@@ -458,24 +480,20 @@ class JobRunner:
             )
         except Exception as err:  # noqa: BLE001 - one bad item must not wedge the job
             _LOGGER.warning("AnyVac job %s: sending %s to %s failed: %s", self.job_id, it["rooms"], entity, err)
+            it["state"] = prev
+            for k in ("sent_at", "sent_from_dock", "sent_targets", "sent_state"):
+                it.pop(k, None)
             it["attempts"] = int(it.get("attempts") or 0) + 1
             if it["attempts"] >= 2:
                 self._block(q, it, "command failed")
             else:
                 self._schedule(f"retry-{it['id']}", ACCEPT_CHECK_S)
             return
-        now = dt_util.utcnow()
-        self._guard_hits.pop(it["id"], None)
-        it["state"] = "sent"
-        it["sent_at"] = _iso(now)
-        it["sent_from_dock"] = self._docked(dd)
-        it["sent_targets"] = before_targets
-        it["sent_state"] = before_state
         it["attempts"] = int(it.get("attempts") or 0) + 1
         q["phase"] = "starting"
         if q["first_sent_at"] is None:
-            q["first_sent_at"] = _iso(now)
-            q["battery_start"] = dd.get("battery")
+            q["first_sent_at"] = it["sent_at"]
+            q["battery_start"] = battery
         self.started_vacuums.add(entity)
         _LOGGER.info("AnyVac job %s: %s <- %s (%s, repeat %s)", self.job_id, entity, it["rooms"], it["kind"], it.get("repeat"))
         self._schedule(f"accept-{duid}", ACCEPT_CHECK_S)
@@ -733,6 +751,15 @@ class JobRunner:
         cleans — the firmware's own resets come when a task closes."""
         base = it.get("baseline")
         if base is None or dd.get("status_state") not in ACTIVE_STATES:
+            return
+        # The snapshot lags the entities: S7 MaxV reset its mop intensity to
+        # "mild" at 08:14:25.019, turned home at 08:14:25.020, and a step at
+        # 08:14:26 still read "segment_cleaning" from the snapshot — the reset
+        # was kept as the user's choice for the next two dry rooms (field
+        # 2026-12-10). The vacuum entity must say it cleans too.
+        states = getattr(self.hass, "states", None)
+        vac = states.get(q.get("vacuum")) if states is not None else None
+        if vac is not None and vac.state != "cleaning":
             return
         now = self._observe(it, dd)
         changed = {k: v for k, v in now.items() if k in base and base[k] != v}

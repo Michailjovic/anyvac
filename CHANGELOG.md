@@ -6,6 +6,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.69.0] - 2026-12-10
+
+Pairs with card 1.67.0 (no card change). Fixes from the field test of 1.68.0
+(2026-12-10, S7 dry + S8 wet over Kitchen, Corridor and Bathroom).
+
+- **The settings guard really watches the new room now.** On its way home the
+  S8 takes the next room within a second (fan reset to "balanced"), but the
+  blocking `send_command` returns about 11 s later. The room was marked sent
+  only after the call, and the guard watches a sent room only — so in 1.68.0
+  it never fired and the suction ran ~13 s again (08:24:08 -> 08:24:21,
+  08:27:46 -> 08:28:00). The room is marked sent before the call (back to
+  queued if the call fails).
+- **A firmware reset at the turn home is no longer kept as the user's
+  choice.** S7 MaxV resets its mop intensity to "mild" at the very instant it
+  turns home; the map snapshot still said "cleaning" and the dry rooms after
+  it got "mild". A change counts as the user's only while the vacuum entity
+  says it cleans too.
+- **The firmware's mid-task mop wash is not the end of the task.** With a
+  by-time wash interval the S8 counts mopping across chained tasks and drives
+  home in the middle of a room when the interval runs out, washes, and
+  finishes the room on its own. AnyVac took the turn home as the end of the
+  task: Bathroom was reported "not started", the job ended, and the resumed
+  rest came out as two extra `run_finished`. The coordinator now counts what
+  the firmware counts (`mop_min_since_wash`: task time with the mop down since
+  the last wash) and a turn home within 1.5 min of the interval keeps the task
+  open; it closes when the robot turns home again or stops.
+- **A wet room that would run past the wash interval waits for the wash.** The
+  runner's own count (time in the room) fell 7 min short of the firmware's, so
+  S8 chained Bathroom at "8 min" of 15. The runner now uses the coordinator's
+  count and sends a wet room on the way home only when it fits before the
+  interval; otherwise the robot docks, washes, and gets it from the dock.
+- **A job's task learned after the job ended is not a run of its own.** Its
+  harvest came after the job had closed and was re-fired as `run_finished`.
+- Tests: `test_field_2026_12_10.py` (6; three fail without the fixes),
+  `test_mid_task_wash.py` (8; four fail without the fixes), one by-time test
+  updated (12 min interval). 657 tests.
+
 ## [1.68.0] - 2026-12-10
 
 Pairs with card 1.67.0 (no card change).
