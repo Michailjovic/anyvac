@@ -23,12 +23,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.core import Context, HomeAssistant, callback
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
@@ -47,6 +48,16 @@ ACCEPT_CHECK_S = 12
 # mop mode reset landed.
 REAPPLY_DELAY_S = 0
 VERIFY_DELAY_S = 20
+# The settings guard (1.68.0): from the command until the settings settled
+# (`baseline`), a reset the robot reports through its entities while it runs a
+# task is undone at once — the vacuum entity and the mop selects follow the
+# Roborock push within ~1 s, while acceptance itself is only seen with the
+# next map or the ACCEPT_CHECK_S timer. Field 2026-12-06: S8 took the next
+# room on its way home, the firmware set the suction to "balanced", and it
+# ran ~12 s before the reapply. At most GUARD_MAX corrections per item, at
+# least GUARD_GAP_S apart, so a setting the robot refuses cannot loop.
+GUARD_GAP_S = 3.0
+GUARD_MAX = 4
 # Below this the firmware refuses a forced start (docs/52 R2).
 MIN_START_BATTERY = 30
 # A job that never ends (robot offline, events lost) is torn down after this
@@ -155,6 +166,9 @@ class JobRunner:
         self.started_vacuums: set[str] = set()
         self._unsub: list[Any] = []
         self._timers: dict[str, Any] = {}
+        self._guard_ents: frozenset[str] = frozenset()
+        self._guard_unsub: Any = None
+        self._guard_hits: dict[str, tuple[int, float]] = {}
         self._lock = asyncio.Lock()
         self._closed = False
         self._finished_reported = False
@@ -271,6 +285,7 @@ class JobRunner:
                 if add is not None:
                     self._unsub.append(add(self._on_coordinator_update))
             self._timers["job"] = async_call_later(self.hass, JOB_MAX_AGE.total_seconds(), self._on_timeout)
+            self._watch_settings()
             if restored:
                 self._reconcile()
             self._publish(force=True)
@@ -350,6 +365,7 @@ class JobRunner:
                 q["phase"] = wait
                 continue
             await self._send(q, nxt, dd)
+        self._watch_settings()
         self._publish()
         self._maybe_finish()
 
@@ -449,6 +465,7 @@ class JobRunner:
                 self._schedule(f"retry-{it['id']}", ACCEPT_CHECK_S)
             return
         now = dt_util.utcnow()
+        self._guard_hits.pop(it["id"], None)
         it["state"] = "sent"
         it["sent_at"] = _iso(now)
         it["sent_from_dock"] = self._docked(dd)
@@ -602,6 +619,77 @@ class JobRunner:
         if not self._closed and it["state"] == "active":
             # From now on a change on the robot is the user's (docs/52 §3.3).
             it["baseline"] = self._observe(it, self._device(duid))
+
+    # -- settings guard: undo a firmware reset the moment it shows (1.68.0) -------------
+
+    def _guard_entities(self) -> frozenset[str]:
+        ents: set[str] = set()
+        for q in self.queues.values():
+            if any(it["state"] not in FINAL for it in q["items"]):
+                if q.get("vacuum"):
+                    ents.add(q["vacuum"])
+                for it in q["items"]:
+                    ents.update(e for e in it.get("watch") or [] if e)
+                    ents.update(sel.get("entity_id") for sel in it.get("selects") or [] if sel.get("entity_id"))
+        return frozenset(ents)
+
+    def _watch_settings(self) -> None:
+        """(Re)subscribe the guard to the job's vacuums and mop selects."""
+        ents = frozenset() if self._closed else self._guard_entities()
+        if ents == self._guard_ents and (self._guard_unsub is not None or not ents):
+            return
+        if self._guard_unsub is not None:
+            self._guard_unsub()
+            self._guard_unsub = None
+        self._guard_ents = ents
+        if ents:
+            self._guard_unsub = async_track_state_change_event(self.hass, sorted(ents), self._on_entity_change)
+
+    def _live_mismatch(self, it: dict[str, Any], vac: Any) -> bool:
+        """Do the robot's entities (not the coordinator's snapshot) show
+        other settings than the item's?"""
+        want = it.get("fan_speed")
+        got = (getattr(vac, "attributes", None) or {}).get("fan_speed")
+        if want and got and str(got).lower() != str(want).lower():
+            return True
+        states = getattr(self.hass, "states", None)
+        for sel in it.get("selects") or []:
+            st = states.get(sel.get("entity_id")) if states is not None else None
+            if st is not None and st.state not in ("unknown", "unavailable") and st.state != sel.get("option"):
+                return True
+        return False
+
+    @callback
+    def _on_entity_change(self, event: Any) -> None:
+        if self._closed:
+            return
+        ent = (getattr(event, "data", None) or {}).get("entity_id")
+        states = getattr(self.hass, "states", None)
+        for q in self.queues.values():
+            it = self._current(q)
+            # Only while the settings are settling; afterwards a change on the
+            # robot is the user's (docs/52 §3.3, `_adopt_user_changes`).
+            if it is None or it.get("baseline") is not None:
+                continue
+            mine = {q.get("vacuum")} | set(it.get("watch") or []) | {
+                sel.get("entity_id") for sel in it.get("selects") or []
+            }
+            if ent not in mine:
+                continue
+            vac = states.get(q["vacuum"]) if states is not None else None
+            # The robot runs a task: it took ours (it was free when we sent).
+            if vac is None or vac.state != "cleaning" or not self._live_mismatch(it, vac):
+                continue
+            count, last = self._guard_hits.get(it["id"], (0, 0.0))
+            now = time.monotonic()
+            if count >= GUARD_MAX or (count and now - last < GUARD_GAP_S):
+                continue
+            self._guard_hits[it["id"]] = (count + 1, now)
+            _LOGGER.info(
+                "AnyVac job %s: %s reset its settings on taking %s; applying them again",
+                self.job_id, q["vacuum"], it["rooms"],
+            )
+            self.hass.async_create_task(self._apply_settings(it))
 
     # -- settings the user changes on the robot ----------------------------------------
 
@@ -1154,6 +1242,7 @@ class JobRunner:
         self._after_edit()
 
     def _after_edit(self) -> None:
+        self._watch_settings()
         for duid, rooms in self._scope().items():
             for coord in _coordinators(self.hass):
                 coord.set_job_rooms(duid, rooms, keep_id=True)
@@ -1283,6 +1372,9 @@ class JobRunner:
         if self._closed and self not in _active_jobs(self.hass):
             return
         self._closed = True
+        if self._guard_unsub is not None:
+            self._guard_unsub()
+            self._guard_unsub = None
         for unsub in self._unsub:
             try:
                 unsub()

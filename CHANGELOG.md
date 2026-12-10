@@ -6,6 +6,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.68.0] - 2026-12-10
+
+Pairs with card 1.67.0 (no card change).
+
+- **A settings reset is undone the moment the robot shows it.** S8 took the
+  next room on its way home (field 2026-12-06, 15:44 and 16:11): the firmware
+  puts its own settings back when it takes a task, so it mopped ~12 s with the
+  suction on "balanced" before the preset (suction off) was applied again. The
+  runner saw the acceptance only with the next map or its 12 s check. A new
+  settings guard watches the job's vacuum entities and mop selects (the
+  Roborock push reaches them within about a second): from the command until
+  the settings settled, a fan or mop select that differs from the room's
+  settings while the robot cleans is set again at once. After that a change is
+  still the user's (docs/52 §3.3). At most 4 corrections per room, at least 3 s
+  apart, so a setting the robot refuses cannot loop.
+- **`job_progress`: a room under way keeps its real start.** Times come from
+  the model over what is left, so the active room's `start_at` moved to "now"
+  with every update (field test 2026-12-10). It is now the time the robot took
+  the room (`accepted_at`, or the send time while it is still being taken).
+- Tests: `test_settings_guard.py` (5; three fail with the guard off) and a
+  `job_progress` start test (fails without the fix). 643 tests.
+
 ## [1.67.0] - 2026-11-28
 
 - **Setting presets live in the integration.** Corridor + Bedroom started from

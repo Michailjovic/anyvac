@@ -130,3 +130,22 @@ def test_a_waiting_wet_item_names_the_robots_it_waits_for(monkeypatch) -> None:
     assert "waits_for" not in wet["f"]            # only queued wet items carry it
     dry = c.job_progress["queues"]["vacuum.s6"]["items"]
     assert all("waits_for" not in r for r in dry)
+
+
+def test_a_room_under_way_keeps_its_real_start(monkeypatch) -> None:
+    """Field 2026-12-10: the active room's `start_at` moved to "now" with every
+    publish (the model runs from now over what is left). It is the time the
+    robot took the room; the finish still comes from the model."""
+    clock = _Clock(T0 + timedelta(minutes=10))
+    c = _coord(monkeypatch, clock)
+    took = (T0 + timedelta(minutes=2)).isoformat(timespec="seconds")
+    c.set_job_state(_state(_queues(
+        [_it("b", "Living", "dry", "active", 40, accepted_at=took, sent_at=T0.isoformat())],
+        [_it("s", "Hall", "wet", "sent", 5, sent_at=(T0 + timedelta(minutes=9)).isoformat(timespec="seconds"))],
+    )))
+    row = c.job_progress["queues"]["vacuum.s6"]["items"][0]
+    assert row["start_at"] == took
+    clock.now += timedelta(minutes=3)
+    assert c.job_progress["queues"]["vacuum.s6"]["items"][0]["start_at"] == took
+    sent = c.job_progress["queues"]["vacuum.s8"]["items"][0]
+    assert sent["start_at"] == (T0 + timedelta(minutes=9)).isoformat(timespec="seconds")

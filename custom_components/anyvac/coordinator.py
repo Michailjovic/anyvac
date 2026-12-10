@@ -2581,6 +2581,11 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     "start_at": at(start_finish[0]) if start_finish else None,
                     "finish_at": at(start_finish[1]) if start_finish else it.get("done_at"),
                 }
+                if state in ("active", "sent") and (it.get("accepted_at") or it.get("sent_at")):
+                    # The model runs from now over what is left; a room under
+                    # way started when the robot took it (field 2026-12-10:
+                    # its start moved to "now" with every publish).
+                    row["start_at"] = it.get("accepted_at") or it.get("sent_at")
                 if it.get("reason"):
                     row["reason"] = it["reason"]
                 if it.get("kind") == "wet" and state == "queued":

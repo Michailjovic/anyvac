@@ -116,6 +116,9 @@ class FakeServices:
                 robot.data["status_state"] = "returning_home"
             elif service == "set_fan_speed":
                 robot.data["mop_signal"] = {"fan_speed_name": data["fan_speed"]}
+                st = self.hass.entity_states.get(ent)
+                if st is not None:  # the entity follows (no event: nothing to undo)
+                    st.attributes = {**st.attributes, "fan_speed": data["fan_speed"]}
         elif domain == "select" and service == "select_option":
             self.states[ent] = data["option"]
 
@@ -142,8 +145,12 @@ class FakeHass:
         self.data: dict[str, Any] = {}
         self.robots: dict[str, Robot] = {}
         self.tasks: set[asyncio.Task] = set()
+        # Entity states with attributes (vacuum entities for the settings guard).
+        self.entity_states: dict[str, SimpleNamespace] = {}
 
     def _state(self, entity_id: str):
+        if entity_id in self.entity_states:
+            return self.entity_states[entity_id]
         val = self.services.states.get(entity_id)
         return SimpleNamespace(state=val) if val is not None else None
 
@@ -218,6 +225,8 @@ class Rig:
         monkeypatch.setattr(jr.dt_util, "utcnow", lambda: self.clock.now)
         monkeypatch.setattr(jr, "_coordinators", lambda hass: [self.coord])
         monkeypatch.setattr(jr, "async_call_later", self._call_later)
+        self.trackers: list[tuple[set[str], Any]] = []
+        monkeypatch.setattr(jr, "async_track_state_change_event", self._track)
         monkeypatch.setattr(jr, "REAPPLY_DELAY_S", 0)
         monkeypatch.setattr(jr, "VERIFY_DELAY_S", 0)
 
@@ -225,6 +234,23 @@ class Rig:
         entry = (delay, cb)
         self.timers.append(entry)
         return lambda: self.timers.remove(entry) if entry in self.timers else None
+
+    def _track(self, hass, entity_ids, action):
+        entry = (set(entity_ids), action)
+        self.trackers.append(entry)
+        return lambda: self.trackers.remove(entry) if entry in self.trackers else None
+
+    async def set_entity(self, entity: str, state: str, **attributes) -> None:
+        """An entity changes (the Roborock push): state-change listeners run."""
+        new = SimpleNamespace(state=state, attributes=dict(attributes))
+        self.hass.entity_states[entity] = new
+        if entity.startswith("select."):
+            self.hass.services.states[entity] = state
+            self.hass.entity_states.pop(entity, None)
+        for ents, action in list(self.trackers):
+            if entity in ents:
+                action(SimpleNamespace(data={"entity_id": entity, "new_state": new}))
+        await self.drain()
 
     def add(self, duid: str, entity: str, **kw) -> Robot:
         robot = Robot(duid, entity, **kw)
