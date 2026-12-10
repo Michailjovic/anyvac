@@ -6,6 +6,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.69.1] - 2026-12-10
+
+Pairs with card 1.67.0 (no card change). From the field test of 1.69.0
+(2026-12-10 09:04–10:05, presets, S6/S7 dry, S8 wet; Home Assistant restarted
+mid-job at 09:28 and the job went on).
+
+- **A task the job sent stays a job task.** After the restart the coordinator
+  had no job scope for S8, so its Kitchen task came out once more as a run of
+  its own (`run_finished` at 10:05, besides the job's report at 09:59). A task
+  is a job task when the job sent its room too, and every send now repeats
+  the job's scope to the coordinator.
+- **Passes come from the job when the robot does not report them.** S6 and
+  S7 MaxV carry no `repeat` in their status: both did 2 passes (Kitchen 16 min,
+  Corridor 5 min) and the reports said 1, and the in-room progress assumed one
+  pass. The job's requested passes fill in; a robot that reports `repeat`
+  (S8) still wins.
+- Tests: 4 new (all fail without the fixes, one only on the new signature).
+  661 tests.
+
 ## [1.69.0] - 2026-12-10
 
 Pairs with card 1.67.0 (no card change). Fixes from the field test of 1.68.0

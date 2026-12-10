@@ -148,3 +148,41 @@ def test_the_count_is_mopping_task_time_since_the_last_wash(monkeypatch, clock) 
     clock.advance(minutes=1)
     d = _extract(fake, clock, monkeypatch, "washing_the_mop")
     assert d["mop_min_since_wash"] == 0.0
+
+
+# ---- second field test of the day (1.69.0, HA restarted mid-job) ------------------
+
+
+def test_a_task_the_job_sent_is_a_job_task_without_the_job_scope(monkeypatch, clock) -> None:
+    """After the restart the coordinator had no job scope for S8; its Kitchen
+    task came out once more as a run of its own when S8 docked."""
+    coord = _new_coordinator(monkeypatch, clock)
+    coord.set_task_item("s6", {"Hall"}, 2)
+    _clean(coord, clock, "s6", HALL, "Hall", 1)
+    _poll(coord, _device("s6", status_state="returning_home", transit=True, battery=80, _path_dry=HALL))
+    coord.set_task_item("s6", None)  # the runner took the result
+    clock.advance(seconds=20)
+    _poll(coord, _device("s6", status_state="returning_home", transit=True, battery=80, _path_dry=HALL))
+    _poll(coord, _device("s6", in_cleaning=False, status_state="charging", _path_dry=HALL))
+    assert "anyvac_run_finished" not in coord.hass.bus.names()
+
+
+def test_passes_come_from_the_job_when_the_robot_does_not_report_them(monkeypatch, clock) -> None:
+    """S6 and S7 MaxV carry no `repeat` in their status: 2 passes read as 1."""
+    coord = _new_coordinator(monkeypatch, clock)
+    coord.set_job_rooms("s6", {"Hall"})
+    coord.set_task_item("s6", {"Hall"}, 2)
+    _clean(coord, clock, "s6", HALL, "Hall", 1)
+    _poll(coord, _device("s6", status_state="returning_home", transit=True, battery=80, _path_dry=HALL))
+    (done,) = _finished(coord)
+    assert done["rooms_result"][0]["passes"] == 2
+
+
+def test_the_robots_own_repeat_wins(monkeypatch, clock) -> None:
+    coord = _new_coordinator(monkeypatch, clock)
+    coord.set_job_rooms("s6", {"Hall"})
+    coord.set_task_item("s6", {"Hall"}, 2)
+    _clean(coord, clock, "s6", HALL, "Hall", 1, repeat=1)
+    _poll(coord, _device("s6", status_state="returning_home", transit=True, battery=80, _path_dry=HALL, repeat=1))
+    (done,) = _finished(coord)
+    assert done["rooms_result"][0]["passes"] == 1

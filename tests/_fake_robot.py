@@ -185,8 +185,10 @@ class FakeCoord:
         else:
             self.job_rooms[duid] = set(rooms)
 
-    def set_task_item(self, duid, rooms):
+    def set_task_item(self, duid, rooms, repeat=None):
         self.task_item[duid] = rooms
+        self.task_repeat = getattr(self, "task_repeat", {})
+        self.task_repeat[duid] = repeat
 
     def discard_task(self, duid):
         self.discarded.append(duid)

@@ -199,3 +199,20 @@ async def test_room_that_fits_before_the_wash_still_chains(monkeypatch) -> None:
     await rig.finish_room(s8, ["Corridor"])
     assert rig.hass.services.sent(S8) == [[18], [17]]
     runner.finish()
+
+
+async def test_every_send_tells_the_coordinator_the_job_and_the_passes(monkeypatch) -> None:
+    rig = Rig(monkeypatch)
+    s6 = rig.add("s6", "vacuum.s6")
+    runner = jr.JobRunner(rig.hass, [
+        item("s6", "vacuum.s6", "dry", "A", 1, repeat=2),
+        item("s6", "vacuum.s6", "dry", "B", 2, repeat=2),
+    ], mode="dry")
+    await runner.start()
+    await rig.drain()
+    assert rig.coord.task_repeat["s6"] == 2
+    await rig.poll()
+    rig.coord.job_rooms.clear()  # lost, as after the restart
+    await rig.finish_room(s6, ["A"])
+    assert rig.coord.job_rooms["s6"] == {"A", "B"}
+    runner.finish()

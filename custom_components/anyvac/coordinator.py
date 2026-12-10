@@ -2768,13 +2768,22 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             })
         return out
 
-    def set_task_item(self, duid: str, rooms: set[str] | None) -> None:
+    def set_task_item(self, duid: str, rooms: set[str] | None, repeat: int | None = None) -> None:
         """The room(s) of the queue item a job just sent to this robot — the
-        measurement targets of the task (docs/52 §9.3). None = not known."""
+        measurement targets of the task (docs/52 §9.3). None = not known.
+        ``repeat`` = the passes the job asked for: S6 and S7 MaxV do not report
+        `repeat` in their status, so their runs counted 1 pass (field
+        2026-12-10, both did 2)."""
+        reps = self.__dict__.setdefault("_task_repeat", {})
         if rooms:
             self._task_item[duid] = set(rooms)
+            if isinstance(repeat, int) and 1 <= repeat <= 3:
+                reps[duid] = repeat
+            else:
+                reps.pop(duid, None)
             self._watch_transit(duid, set(rooms))
         else:
+            reps.pop(duid, None)
             done = self._task_item.pop(duid, None)
             if done and len(done) == 1 and hasattr(self, "_last_task_room"):
                 self._last_task_room[duid] = next(iter(done))
@@ -3340,6 +3349,8 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             return
         if cleaning:
             rep = device.data.get("repeat")
+            if not (isinstance(rep, int) and 1 <= rep <= 3):
+                rep = self.__dict__.get("_task_repeat", {}).get(duid)
             if isinstance(rep, int) and 1 <= rep <= 3:
                 run.passes = rep
             route = (device.data.get("mop_signal") or {}).get("mop_route_name")
@@ -3618,6 +3629,10 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         self._confirmed_room[duid] = None
         self._raw_room[duid] = None
         self._raw_count[duid] = 0
+        # A task the job sent is a job task even if the job scope is missing
+        # (field 2026-12-10, after a restart: the Kitchen task came out again
+        # as a run of its own once the job had ended).
+        in_job = duid in self._job_rooms or bool(self._task_item.get(duid))
         event = self._run_event(device)
         event["rooms_result"] = self._task_result(device)
         event["battery"] = device.data.get("battery")
@@ -3631,7 +3646,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # already stopped (`in_cleaning` fell) is learned now.
         self._harvest_pending[duid] = {
             "at": dt_util.utcnow(), "polls": 0, "event": event,
-            "job": duid in self._job_rooms,
+            "job": in_job,
         }
         if not device.data.get("in_cleaning"):
             self._harvest_now(device)

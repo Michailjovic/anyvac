@@ -451,8 +451,12 @@ class JobRunner:
         from_dock = self._docked(dd)
         battery = dd.get("battery")
         await self._apply_settings(it)
+        scope = self._scope().get(duid) or set(it.get("rooms") or [])
         for coord in _coordinators(self.hass):
-            coord.set_task_item(duid, set(it.get("rooms") or []))
+            # The job's scope once more: a coordinator that lost it (field
+            # 2026-12-10, after a restart) learns it with the next room.
+            coord.set_job_rooms(duid, scope, keep_id=True)
+            coord.set_task_item(duid, set(it.get("rooms") or []), int(it.get("repeat") or 1))
         # The item counts as sent BEFORE the call returns: on its way home the
         # S8 takes the task within a second, yet the blocking `send_command`
         # returns ~11 s later (field 2026-12-10: called 08:24:07.5, robot
@@ -1368,7 +1372,7 @@ class JobRunner:
                 if not targets or targets == set(it["segments"]):
                     it["state"] = "active"
                     for coord in _coordinators(self.hass):
-                        coord.set_task_item(duid, set(it.get("rooms") or []))
+                        coord.set_task_item(duid, set(it.get("rooms") or []), int(it.get("repeat") or 1))
                     # The restart may have cut the send-again-and-check after the
                     # robot took the room (field 2026-11-27: S7 took the Bedroom at
                     # 10:23:23, HA restarted at 10:24, and S7 vacuumed it with the
