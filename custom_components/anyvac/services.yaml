@@ -533,6 +533,23 @@ cancel:
       selector:
         boolean:
 
+live_view:
+  name: Live view
+  description: >-
+    Tell AnyVac that someone is looking at these vacuums right now (the AnyVac
+    card calls this every 60 s while it is visible). For the next 90 s, a
+    vacuum that cleans and has no local live position gets its map from the
+    Roborock cloud at the interval set in the integration options (docs/54).
+  fields:
+    vacuums:
+      name: Vacuums
+      description: >-
+        Vacuums shown (entity ids or duids). Omit for every vacuum.
+      selector:
+        entity:
+          domain: vacuum
+          multiple: true
+
 select_rooms:
   name: Select rooms
   description: >-

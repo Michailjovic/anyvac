@@ -17,6 +17,7 @@ yields no data for that vacuum rather than raising.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import math
@@ -46,14 +47,22 @@ from . import battery as batterymod
 from . import transit as transitmod
 from .const import (
     DEFAULT_EXPOSE_LEGACY_MM,
+    DEFAULT_LIVE_CLOUD,
+    DEFAULT_LIVE_CLOUD_INTERVAL,
     DEFAULT_LIVE_DIFF,
     DOMAIN,
     LIVE_DIFF_BACKOFF_S,
     LIVE_DIFF_INTERVAL_S,
     LIVE_DIFF_MAX_FAILS,
     LIVE_DIFF_NODIFF_LIMIT,
+    LIVE_CLOUD_INTERVAL_MAX,
+    LIVE_CLOUD_INTERVAL_MIN,
+    LIVE_CLOUD_TIMEOUT_S,
     LIVE_DIFF_TIMEOUT_S,
+    LIVE_VIEW_TTL_S,
     OPT_EXPOSE_LEGACY_MM,
+    OPT_LIVE_CLOUD,
+    OPT_LIVE_CLOUD_INTERVAL,
     OPT_LIVE_DIFF,
     PATH_MAX_POINTS,
     ROBOROCK_DOMAIN,
@@ -1505,6 +1514,24 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # field report "still every 30 s" — live updates only right after a
         # full-map refresh; these say what the diff answers in between).
         self._live_stats: dict[str, dict[str, Any]] = {}
+        # docs/54 (1.70.0): the same live trail from the FULL map over the cloud,
+        # for robots without a usable local diff — only while someone has the
+        # AnyVac card open (`anyvac.live_view`) and the robot cleans.
+        self._live_cloud_enabled: bool = entry.options.get(OPT_LIVE_CLOUD, DEFAULT_LIVE_CLOUD)
+        try:
+            interval = int(entry.options.get(OPT_LIVE_CLOUD_INTERVAL, DEFAULT_LIVE_CLOUD_INTERVAL))
+        except (TypeError, ValueError):
+            interval = DEFAULT_LIVE_CLOUD_INTERVAL
+        self._live_cloud_interval: int = max(
+            LIVE_CLOUD_INTERVAL_MIN, min(LIVE_CLOUD_INTERVAL_MAX, interval)
+        )
+        # monotonic deadline per duid, and for "every vacuum" (a call without
+        # `vacuums`). In memory only — the signal is meant to expire on its own.
+        self._live_view_until: dict[str, float] = {}
+        self._live_view_all_until: float = 0.0
+        # Per duid: (raw snapshot bytes, its path point count, its last point) —
+        # the anchor a cloud extension must continue from (livediff.extension_since).
+        self._live_anchor: dict[str, tuple[bytes, int, tuple[int, int] | None]] = {}
         # 1.51.6 (plan po auditu, A0): `clean_type_trace` — the full polls around
         # a clean's falling edge plus the clean_type AnyVac's own clean events
         # carried. Field report 2026-11-12: a dry S7 MaxV run is announced as wet.
@@ -5021,17 +5048,136 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             return
         zero = {"with_points": 0, "empty": 0, "no_diff": 0, "no_answer": 0, "failed": 0}
         st = stats.setdefault(duid, {**zero, "since_snapshot": dict(zero)})
+        # docs/54: which poller answered last — "local" diff or "cloud" full map.
+        st["source"] = extra.pop("source", "local")
+        if st["source"] == "cloud" and isinstance(extra.get("bytes"), int):
+            st["cloud_bytes"] = st.get("cloud_bytes", 0) + extra["bytes"]
         st[what] = st.get(what, 0) + 1
         st["since_snapshot"][what] = st["since_snapshot"].get(what, 0) + 1
         st["last"] = {"what": what, "at": dt_util.utcnow().isoformat(timespec="seconds"), **extra}
 
     def start_live(self) -> CALLBACK_TYPE:
-        """Start the live poller; returns its unsubscribe callback."""
-        if not self._live_enabled:
-            return lambda: None
-        return async_track_time_interval(
-            self.hass, self._live_tick, timedelta(seconds=LIVE_DIFF_INTERVAL_S)
+        """Start the live pollers (local diff, docs/48; cloud full map while the
+        card is open, docs/54); returns one unsubscribe callback for both."""
+        unsubs: list[CALLBACK_TYPE] = []
+        if self._live_enabled:
+            unsubs.append(async_track_time_interval(
+                self.hass, self._live_tick, timedelta(seconds=LIVE_DIFF_INTERVAL_S)
+            ))
+        if getattr(self, "_live_cloud_enabled", False):
+            unsubs.append(async_track_time_interval(
+                self.hass, self._live_cloud_tick,
+                timedelta(seconds=self._live_cloud_interval),
+            ))
+
+        def _unsub() -> None:
+            for u in unsubs:
+                u()
+
+        return _unsub
+
+    # -- docs/54: cloud live map while the card is open ----------------------
+
+    def note_live_view(self, duids: list[str] | None) -> None:
+        """`anyvac.live_view`: someone looks at these vacuums (None = all)."""
+        until = time.monotonic() + LIVE_VIEW_TTL_S
+        if duids is None:
+            self._live_view_all_until = until
+            return
+        for duid in duids:
+            self._live_view_until[duid] = until
+
+    def _live_viewed(self, duid: str, now: float) -> bool:
+        return (
+            getattr(self, "_live_view_all_until", 0.0) > now
+            or getattr(self, "_live_view_until", {}).get(duid, 0.0) > now
         )
+
+    def _local_diff_usable(self, duid: str) -> bool:
+        """Does the local diff poller (docs/48) cover this robot right now?"""
+        if not self._live_enabled or duid in getattr(self, "_live_unsupported", ()):
+            return False
+        rb = self.roborock_coordinator_for(duid)
+        if rb is None:
+            return False
+        try:
+            v1ch = localchannel.v1_channel_of(rb)
+        except Exception:  # noqa: BLE001 - no v1 channel = no local diff
+            return False
+        return bool(getattr(v1ch, "is_local_connected", False))
+
+    @callback
+    def _live_cloud_tick(self, _now: Any = None) -> None:
+        now = time.monotonic()
+        for duid, device in (self.data or {}).items():
+            if not device.data.get("in_cleaning") or duid in self._live_inflight:
+                continue
+            if not self._live_viewed(duid, now):
+                continue
+            if self._live_backoff.get(duid, 0.0) > now:
+                continue
+            if self._local_diff_usable(duid):
+                continue  # the local diff is faster and uses no cloud
+            self._live_inflight.add(duid)
+            self.hass.async_create_background_task(
+                self._live_cloud_fetch(duid), f"anyvac live cloud {duid}"
+            )
+
+    def _live_snapshot_anchor(self, duid: str, rb: Any) -> tuple[int, tuple[int, int] | None]:
+        """(path points, last point) of the snapshot HA holds for this robot,
+        decoded once per snapshot."""
+        raw = _raw_map_bytes(rb)
+        if raw is None:
+            return 0, None
+        cached = self._live_anchor.get(duid)
+        if cached is not None and (cached[0] is raw or cached[0] == raw):
+            return cached[1], cached[2]
+        count, last = livediff.last_path_point(raw)
+        self._live_anchor[duid] = (raw, count, last)
+        return count, last
+
+    async def _live_cloud_fetch(self, duid: str) -> None:
+        """One full map over the cloud → the live trail (docs/54 A2).
+
+        Sends `get_map_v1` on python-roborock's own map channel but does NOT
+        touch its map trait: the answer is decoded here (livediff, no image
+        render) and only feeds the display-only `live` attribute."""
+        try:
+            rb = self.roborock_coordinator_for(duid)
+            trait = getattr(getattr(rb, "properties_api", None), "map_content", None)
+            channel = getattr(trait, "rpc_channel", None)
+            command = getattr(trait, "command", None)
+            if channel is None or command is None:
+                return
+            t0 = time.monotonic()
+            raw = await asyncio.wait_for(channel.send_command(command), LIVE_CLOUD_TIMEOUT_S)
+            ms = round((time.monotonic() - t0) * 1000)
+            full = livediff.parse_full_map(raw)
+            if full is None:
+                self._live_count(duid, "failed", source="cloud", error="not a map", ms=ms)
+                self._live_failed(duid)
+                return
+            self._live_fails[duid] = 0
+            device = (self.data or {}).get(duid)
+            if device is None:
+                return
+            base = int(device.data.get("path_points") or 0)
+            count, last = self._live_snapshot_anchor(duid, rb)
+            anchor = last if count == base else None
+            parsed = livediff.extension_since(full, base, anchor)
+            self._live_count(
+                duid, "with_points" if parsed["points"] else "empty", source="cloud",
+                points=len(parsed["points"]), ms=ms, bytes=len(raw),
+                map_sequence=full.get("map_sequence"),
+            )
+            self._apply_live(duid, parsed)
+        except Exception as err:  # noqa: BLE001 - display-only, never fatal
+            _LOGGER.debug("AnyVac: live cloud map for %s failed: %s", duid, err)
+            self._live_count(duid, "failed", source="cloud",
+                             error=f"{type(err).__name__}: {err}"[:120])
+            self._live_failed(duid)
+        finally:
+            self._live_inflight.discard(duid)
 
     @callback
     def _live_tick(self, _now: Any = None) -> None:

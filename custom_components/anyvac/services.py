@@ -122,6 +122,7 @@ SERVICE_UPLOAD_ASSET = "upload_asset"
 SERVICE_SET_SERVICE_POINT = "set_service_point"
 SERVICE_REMOVE_SERVICE_POINT = "remove_service_point"
 SERVICE_GO_TO_SERVICE_POINT = "go_to_service_point"
+SERVICE_LIVE_VIEW = "live_view"
 
 # docs/51 §1.4: config/www-relative folder the studio's Furniture tool lists.
 FURNITURE_DIR = ("anyvac", "furniture")
@@ -148,6 +149,7 @@ ADMIN_SERVICES: frozenset[str] = frozenset(
 
 ALL_SERVICES = (
     SERVICE_SELECT_ROOMS,
+    SERVICE_LIVE_VIEW,
     SERVICE_SET_SERVICE_POINT,
     SERVICE_REMOVE_SERVICE_POINT,
     SERVICE_GO_TO_SERVICE_POINT,
@@ -550,6 +552,13 @@ DOCK_TOGGLE_SCHEMA = DOCK_ACTION_SCHEMA.extend(
 # docs/47 §4. Every map request goes over the Roborock CLOUD (python-roborock's
 # map RPC channel is MQTT-only, even when the robot is connected locally), so
 # the floor of 3 s and the 5 minute cap keep a probe from hammering it.
+# docs/54: the AnyVac card calls this every 60 s while it is visible. Not an
+# admin service — every dashboard user opens the card.
+LIVE_VIEW_SCHEMA = vol.Schema(
+    {vol.Optional("vacuums"): vol.All(
+        lambda v: v if isinstance(v, list) else [v], [vol.Coerce(str)]
+    )}
+)
 PROBE_INTERVAL_MIN_S = 3.0
 PROBE_DURATION_MAX_S = 300.0
 PROBE_MAP_RATE_SCHEMA = vol.Schema(
@@ -2988,6 +2997,22 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
         except OSError as err:
             raise HomeAssistantError(f"anyvac.list_assets: {err}") from err
 
+    async def _handle_live_view(call: ServiceCall) -> None:
+        # docs/54 A2.1: "someone looks at these vacuums" — keeps the cloud live
+        # map going for LIVE_VIEW_TTL_S. Unknown vacuums are ignored (a card
+        # may list a vacuum another integration drives).
+        wanted = call.data.get("vacuums")
+        for coord in _coordinators(hass):
+            if wanted is None:
+                coord.note_live_view(None)
+                continue
+            duids = []
+            for ref in wanted:
+                duid = ref if ref in (coord.data or {}) else duid_for_entity(hass, ref)
+                if duid:
+                    duids.append(duid)
+            coord.note_live_view(duids)
+
     async def _handle_cancel(call: ServiceCall) -> None:
         started = _cancel_jobs(hass)
         if call.data.get("return_to_base", True) and started:
@@ -3016,6 +3041,7 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
         (SERVICE_REMOVE_SERVICE_POINT, _handle_remove_service_point, SERVICE_POINT_TARGET_SCHEMA, SupportsResponse.NONE),
         (SERVICE_GO_TO_SERVICE_POINT, _handle_go_to_service_point, SERVICE_POINT_TARGET_SCHEMA, SupportsResponse.NONE),
         (SERVICE_CANCEL, _handle_cancel, CANCEL_SCHEMA, SupportsResponse.NONE),
+        (SERVICE_LIVE_VIEW, _handle_live_view, LIVE_VIEW_SCHEMA, SupportsResponse.NONE),
         (SERVICE_EDIT_JOB, _handle_edit_job, EDIT_JOB_SCHEMA, SupportsResponse.OPTIONAL),
         (SERVICE_DOCK_EMPTY, _handle_dock_empty, DOCK_TOGGLE_SCHEMA, SupportsResponse.NONE),
         (SERVICE_DOCK_WASH, _handle_dock_wash, DOCK_TOGGLE_SCHEMA, SupportsResponse.NONE),

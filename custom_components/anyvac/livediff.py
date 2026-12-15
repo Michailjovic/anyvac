@@ -13,6 +13,12 @@ full map uses, see vacuum_map_parser_roborock):
                            previous diff, starting at global index ``start``
 * type 18 MOP_PATH       — one flag byte per new point (non-zero = mop down,
                            exactly how the parser builds ``mop_path``)
+
+docs/54 (1.70.0): the same blocks also make up the FULL map that
+``get_map_v1`` returns over the cloud. ``parse_full_map`` decodes it without
+the library parser (no image render), and ``extension_since`` turns it into
+the same shape as one parsed diff, so a robot without a usable local diff
+(S6, S7 MaxV) feeds the very same ``LiveTrail``.
 """
 
 from __future__ import annotations
@@ -86,6 +92,62 @@ def parse_diff(answer: Any) -> dict[str, Any] | None:
     if len(flags) < len(out["points"]):  # no/short mop block: treat as dry
         out["flags"] = flags + [0] * (len(out["points"]) - len(flags))
     return out
+
+
+def parse_full_map(raw: Any) -> dict[str, Any] | None:
+    """A full raw Roborock v1 map (``get_map_v1`` answer, the same bytes as
+    ``MapContent.raw_api_response``) → ``{"pos", "points", "flags",
+    "map_sequence"}`` or None when it is not a map.
+
+    The map header (length u16 at 0x02, ``map_sequence`` i32 at 0x10 — same
+    offsets as ``vacuum_map_parser_roborock``) is skipped; the blocks
+    behind it are the standard ones ``decode_blocks`` walks. Unlike a diff, the
+    PATH block holds the WHOLE trace of the current task.
+    """
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 0x14:
+        return None
+    raw = bytes(raw)
+    hlen = struct.unpack_from("<H", raw, 0x02)[0]
+    if hlen < 0x14 or hlen >= len(raw):
+        return None
+    out = decode_blocks(raw[hlen:])
+    out["map_sequence"] = struct.unpack_from("<i", raw, 0x10)[0]
+    flags = out["flags"]
+    if len(flags) < len(out["points"]):  # no/short mop block: treat as dry
+        out["flags"] = flags + [0] * (len(out["points"]) - len(flags))
+    return out
+
+
+def extension_since(
+    full: dict[str, Any], base: int, anchor: tuple[int, int] | None
+) -> dict[str, Any]:
+    """The part of a full map that extends a snapshot of ``base`` path points,
+    in the shape of one parsed diff (``start``, ``pos``, ``points``, ``flags``).
+
+    ``anchor`` is the snapshot's own last path point. The new points are used
+    only when the full map's point ``base - 1`` is that same point — otherwise
+    the robot started a new task since the snapshot (the trace restarted) and
+    appending would join two different traces. Position always passes.
+    """
+    pts = full.get("points") or []
+    out: dict[str, Any] = {"start": None, "pos": full.get("pos"), "points": [], "flags": []}
+    if base <= 0 or len(pts) <= base or anchor is None:
+        return out
+    if tuple(pts[base - 1]) != tuple(anchor):
+        return out
+    flags = full.get("flags") or [0] * len(pts)
+    out["start"] = base
+    out["points"] = list(pts[base:])
+    out["flags"] = list(flags[base:])
+    return out
+
+
+def last_path_point(raw: Any) -> tuple[int, tuple[int, int] | None]:
+    """(path point count, last point) of a full raw map; (0, None) when none."""
+    full = parse_full_map(raw)
+    if full is None or not full["points"]:
+        return 0, None
+    return len(full["points"]), tuple(full["points"][-1])
 
 
 @dataclass

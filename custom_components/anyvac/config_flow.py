@@ -4,7 +4,9 @@ AnyVac needs no credentials of its own — it reads data from the already
 configured Roborock integration. The setup flow is therefore a single
 confirmation step and only one instance is allowed.
 
-The options flow carries the opt-ins (legacy mm attributes, live position) and,
+The options flow carries the opt-ins (legacy mm attributes, live position from
+the local diff and, docs/54, from the cloud while the card is open, with its
+interval) and,
 since 1.66.0, the role of each vacuum (roles.py). Roles are not config entry
 options: they live in the integration's own store (the same one
 ``anyvac.set_vacuum_role`` writes), so the card and this form never disagree
@@ -26,6 +28,9 @@ from homeassistant.config_entries import (
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import section
 from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
@@ -33,9 +38,15 @@ from homeassistant.helpers.selector import (
 
 from .const import (
     DEFAULT_EXPOSE_LEGACY_MM,
+    DEFAULT_LIVE_CLOUD,
+    DEFAULT_LIVE_CLOUD_INTERVAL,
     DEFAULT_LIVE_DIFF,
     DOMAIN,
+    LIVE_CLOUD_INTERVAL_MAX,
+    LIVE_CLOUD_INTERVAL_MIN,
     OPT_EXPOSE_LEGACY_MM,
+    OPT_LIVE_CLOUD,
+    OPT_LIVE_CLOUD_INTERVAL,
     OPT_LIVE_DIFF,
 )
 from .planner import vacuum_entity_for_duid
@@ -125,6 +136,24 @@ class AnyVacOptionsFlow(OptionsFlow):
                         OPT_LIVE_DIFF,
                         default=self.config_entry.options.get(OPT_LIVE_DIFF, DEFAULT_LIVE_DIFF),
                     ): bool,
+                    vol.Optional(
+                        OPT_LIVE_CLOUD,
+                        default=self.config_entry.options.get(OPT_LIVE_CLOUD, DEFAULT_LIVE_CLOUD),
+                    ): bool,
+                    vol.Optional(
+                        OPT_LIVE_CLOUD_INTERVAL,
+                        default=self.config_entry.options.get(
+                            OPT_LIVE_CLOUD_INTERVAL, DEFAULT_LIVE_CLOUD_INTERVAL
+                        ),
+                    ): NumberSelector(
+                        NumberSelectorConfig(
+                            min=LIVE_CLOUD_INTERVAL_MIN,
+                            max=LIVE_CLOUD_INTERVAL_MAX,
+                            step=1,
+                            unit_of_measurement="s",
+                            mode=NumberSelectorMode.SLIDER,
+                        )
+                    ),
                 }
             ),
         )

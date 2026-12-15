@@ -44,6 +44,19 @@ LIVE_DIFF_BACKOFF_S = 60.0
 # docs/48 §4.2: diff-less answers in a row (while cleaning) before the live
 # poller gives up on a robot — 20 × 3 s = one minute of cleaning.
 LIVE_DIFF_NODIFF_LIMIT = 20
+# docs/54 (1.70.0): live position from the full map over the cloud, for robots
+# without a usable local diff — only while the AnyVac card is open (the card
+# calls `anyvac.live_view`) and the robot cleans.
+OPT_LIVE_CLOUD = "live_position_cloud"
+DEFAULT_LIVE_CLOUD = True
+OPT_LIVE_CLOUD_INTERVAL = "live_position_cloud_interval"
+DEFAULT_LIVE_CLOUD_INTERVAL = 10
+LIVE_CLOUD_INTERVAL_MIN = 5
+LIVE_CLOUD_INTERVAL_MAX = 30
+LIVE_CLOUD_TIMEOUT_S = 15.0
+# How long one `anyvac.live_view` keeps the cloud fetch going. The card sends
+# one every 60 s while visible, so 90 s survives one late heartbeat.
+LIVE_VIEW_TTL_S = 90.0
 
 
 # 1.51.8 (plan po auditu, B2): every `.storage` file the integration writes, as

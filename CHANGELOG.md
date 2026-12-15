@@ -6,6 +6,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.70.0] - 2026-12-15
+
+Pairs with card 1.70.0 (the card sends the new `anyvac.live_view`). docs/54
+part A: a faster live map for vacuums without the local live position.
+
+- **Live position over the cloud while the card is open.** S6 and S7 MaxV
+  have no usable local diff (docs/48 §4.2) and move on the map only with the
+  official integration's 30-second snapshot. Measured 2026-12-15: both make a
+  new map every 4 s, but always send it over the cloud, also when asked
+  locally. While such a vacuum cleans and an AnyVac card showing it is open,
+  AnyVac now fetches its full map over the cloud at a set interval and feeds
+  the same display-only `live` attribute the local diff uses. Nothing is
+  fetched without an open card, and a vacuum with a working local diff (S8)
+  stays on it.
+- **New service `anyvac.live_view`** (`vacuums`, or none = all): "someone is
+  looking at these vacuums". The card calls it every 60 s while visible; the
+  signal lasts 90 s. Not an admin service.
+- **New options:** "Faster live map over the cloud while the card is open"
+  (default on) and its interval, 5–30 s (default 10 s). About 1–2 MB per
+  minute per cleaning vacuum at 10 s.
+- The map is decoded from its blocks (no image render) and python-roborock's
+  map trait is not touched. New points are used only when they continue the
+  snapshot's own trace; after a task change (the robot restarts its trace)
+  only the position moves. One failed fetch never pauses it (the S7 failed
+  once right at a room change); three in a row pause it for 60 s.
+- `live_stats` gains `source` (`local` / `cloud`) and `cloud_bytes`.
+- `roborock.get_vacuum_current_position` (what another integration pulses)
+  does not help here: it refreshes the library's map trait, AnyVac reads the
+  home's per-map content (docs/54 A1).
+- Tests: 12 new (the decoder against python-roborock's own parser), 673 tests.
+
 ## [1.69.1] - 2026-12-10
 
 Pairs with card 1.67.0 (no card change). From the field test of 1.69.0
