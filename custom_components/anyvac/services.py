@@ -1921,10 +1921,31 @@ async def _run_dps_probe(
     """docs/55 §5: listen to one robot's pushes on both transports until the
     probe's end or a stop, writing them to the probe's file in batches."""
 
+    last_status_ask = [0.0]
+
+    async def _status_on_error(t0: float) -> None:
+        # 1.77.1: the error state lasts under a second on the S6 — ask for the
+        # status right away, over the local connection, to see the error code.
+        try:
+            res = await localprobe.local_request(v1ch, "get_status", watch_cloud=False)
+            rec = {"kind": "status_on_error", "latency_ms": res.get("latency_ms"),
+                   **dpsprobe.status_fields(res.get("ack"))}
+            if res.get("ack_error"):
+                rec["error"] = res["ack_error"]
+        except Exception as err:  # noqa: BLE001 - not connected locally etc.
+            rec = {"kind": "status_on_error", "error": f"{type(err).__name__}: {err}"[:200]}
+        rec["since_push_ms"] = round((time.monotonic() - t0) * 1000)
+        _LOGGER.info("AnyVac probe_dps %s: %s", probe.name, probe.record(rec, dt_util.utcnow()))
+
     def _on(via: str, message: Any) -> None:
         for rec in probe.on_message(via, message, dt_util.utcnow()):
             if rec["kind"] in ("notify", "unknown_dps", "other"):
                 _LOGGER.info("AnyVac probe_dps %s (%s): %s", probe.name, via, rec)
+            if dpsprobe.error_state_push(rec):
+                now_m = time.monotonic()
+                if now_m - last_status_ask[0] >= dpsprobe.STATUS_ON_ERROR_GAP_S:
+                    last_status_ask[0] = now_m
+                    hass.async_create_task(_status_on_error(now_m))
 
     async def _attach_local() -> None:
         # The library replaces its local channel when it reconnects.

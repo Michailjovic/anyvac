@@ -65,6 +65,9 @@ class _Hass:
     async def async_add_executor_job(self, fn, *args):
         return fn(*args)
 
+    def async_create_task(self, coro):
+        return asyncio.get_running_loop().create_task(coro)
+
 
 @pytest.mark.asyncio
 async def test_run_writes_pushes_from_both_transports_and_unsubscribes(tmp_path, monkeypatch) -> None:
@@ -112,3 +115,46 @@ async def test_run_follows_a_new_local_channel(tmp_path, monkeypatch) -> None:
 def test_probe_dps_is_an_admin_service() -> None:
     assert svc.SERVICE_PROBE_DPS in svc.ADMIN_SERVICES
     assert svc.SERVICE_PROBE_DPS in svc.ALL_SERVICES
+
+
+def test_local_transport_is_counted_not_kept() -> None:
+    p = dpsprobe.DpsProbe("d", "s6", "/tmp/x.jsonl", NOW + timedelta(hours=1))
+    assert dpsprobe.classify(_msg(3)) == [{"kind": "transport", "protocol": 3}]
+    assert dpsprobe.classify(_msg(5, raw=b"")) == [{"kind": "transport", "protocol": 5}]
+    p.on_message("local", _msg(3), NOW)
+    p.on_message("local", _msg(5, raw=b""), NOW)
+    assert p.counts == {"local:transport": 2} and p.pending == [] and p.notable == []
+
+
+def test_error_state_push_and_status_fields() -> None:
+    rec = {"kind": "notify", "method": "props", "params": {"state": 12, "battery": 98}}
+    assert dpsprobe.error_state_push(rec)
+    assert not dpsprobe.error_state_push({**rec, "params": {"state": 10}})
+    assert dpsprobe.status_fields([{"state": 12, "error_code": 7, "msg_seq": 1}]) == {"state": 12, "error_code": 7}
+
+
+@pytest.mark.asyncio
+async def test_error_state_asks_for_the_status_at_once(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(svc.dt_util, "utcnow", lambda: NOW)
+    asked = []
+
+    async def fake_request(v1ch, method, **kw):
+        asked.append((method, kw))
+        return {"ack": [{"state": 12, "error_code": 7}], "latency_ms": 80, "ack_error": None}
+
+    monkeypatch.setattr(svc.localprobe, "local_request", fake_request)
+    mqtt = _Chan()
+    v1ch = SimpleNamespace(_local_channel=None, _mqtt_channel=mqtt)
+    probe = dpsprobe.DpsProbe("d", "s6", str(tmp_path / "p.jsonl"), NOW + timedelta(hours=1))
+    wake = asyncio.Event()
+    task = asyncio.create_task(svc._run_dps_probe(_Hass(), probe, v1ch, wake, tick_s=0.01))
+    await asyncio.sleep(0.02)
+    push = json.dumps({"method": "props", "params": {"state": 12, "battery": 98}})
+    mqtt.cb(_msg(102, {"dps": {"102": push}}))
+    mqtt.cb(_msg(102, {"dps": {"102": push}}))  # the burst asks once
+    await asyncio.sleep(0.05)
+    wake.set()
+    await task
+    assert asked == [("get_status", {"watch_cloud": False})]
+    rec = next(r for r in probe.notable if r["kind"] == "status_on_error")
+    assert rec["error_code"] == 7 and rec["state"] == 12

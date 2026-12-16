@@ -6,6 +6,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.77.1] - 2026-12-16
+
+Pairs with card 1.77.1. docs/55 §6.
+
+- **A room the robot stopped in is not done.** Field test 2026-12-16
+  (`anyvac.probe_dps` on the S6, `roborock.vacuum.a08`): a cliff error shows
+  as `state 12` for under a second and then `paused`; the 30 s poll only sees
+  the pause and no error code reaches HA. "Dock not found" shows as nothing
+  but `returning_home → idle`. A task that ends from `paused`, `idle` or
+  `error` (the user sends the robot home from the pause, or stops it) now
+  leaves its room `incomplete` / `interrupted` unless 80 % of the floor was
+  covered anyway: no `room_done`, the dry item is blocked as `interrupted`
+  and the mop waits. Paused, resumed and finished stays done.
+- **`anyvac.probe_dps`:** local hello/ping and empty acks are counted as
+  `transport`, not written or listed (they buried the notable list). A push
+  with the error state (`state 12`) makes the probe ask for the status over
+  the local connection at once and record it as `status_on_error`
+  (`error_code`, `state`, latency) — whether the error code can be caught
+  before the robot pauses.
+
 ## [1.77.0] - 2026-12-16
 
 Pairs with card 1.77.0. docs/55.

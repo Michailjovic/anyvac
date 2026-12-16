@@ -1018,6 +1018,10 @@ class JobRunner:
                 it["reason"] = "error"
                 it["error"] = code
                 self._warn(f"{q['vacuum']}: {names} — stopped on an error ({code})")
+            elif any(r.get("interrupted") for r in failed):
+                # The task ended from a pause / stop (docs/55 §6).
+                it["reason"] = "interrupted"
+                self._warn(f"{q['vacuum']}: {names} — interrupted before the room was done")
             else:
                 # No error code, but the room was left mostly undone (docs/55).
                 it["reason"] = "stopped early"

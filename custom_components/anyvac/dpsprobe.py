@@ -25,6 +25,12 @@ from typing import Any
 # Data points python-roborock decodes (roborock_message.RoborockDataProtocol).
 KNOWN_DPS = {120, 121, 122, 123, 124, 125, 126, 127, 128, 130, 131, 132, 133, 134, 135}
 MAP_PROTOCOLS = {300, 301}
+# Hello / ping messages of the local connection — transport only.
+TRANSPORT_PROTOCOLS = {0, 1, 2, 3}
+# 1.77.1: the S6 shows an error as `state 12` for under a second
+# (field 2026-12-16), so the probe asks for the status right away.
+ERROR_STATE = 12
+STATUS_ON_ERROR_GAP_S = 5.0
 NOTABLE_MAX = 300
 TEXT_MAX = 2000
 
@@ -45,6 +51,10 @@ def classify(message: Any) -> list[dict[str, Any]]:
     payload = getattr(message, "payload", None)
     if proto in MAP_PROTOCOLS:
         return [{"kind": "map", "protocol": proto, "bytes": len(payload or b"")}]
+    if proto in TRANSPORT_PROTOCOLS or not payload:
+        # Local hello/ping, and the empty acks the local connection sends
+        # around every request (1.77.1: they buried the notable list).
+        return [{"kind": "transport", "protocol": proto}]
     try:
         body = json.loads(payload.decode()) if payload else None
     except (UnicodeDecodeError, ValueError, AttributeError):
@@ -117,7 +127,9 @@ class DpsProbe:
         for rec in records:
             kind = rec["kind"]
             self.counts[f"{via}:{kind}"] += 1
-            if kind == "map" or (kind == "rpc_answer" and not self.include_rpc and "error" not in rec):
+            if kind in ("map", "transport") or (
+                kind == "rpc_answer" and not self.include_rpc and "error" not in rec
+            ):
                 continue
             rec = {"t": now.isoformat(timespec="milliseconds"), "via": via, **rec}
             self.pending.append(json.dumps(rec, ensure_ascii=False, default=str))
@@ -127,6 +139,16 @@ class DpsProbe:
                 if len(self.notable) > NOTABLE_MAX:
                     del self.notable[0]
         return kept
+
+    def record(self, rec: dict[str, Any], now: datetime) -> dict[str, Any]:
+        """Keep a record the probe made itself (e.g. ``status_on_error``)."""
+        rec = {"t": now.isoformat(timespec="milliseconds"), **rec}
+        self.counts[rec.get("kind", "other")] += 1
+        self.pending.append(json.dumps(rec, ensure_ascii=False, default=str))
+        self.notable.append(rec)
+        if len(self.notable) > NOTABLE_MAX:
+            del self.notable[0]
+        return rec
 
     def summary(self, status: str) -> dict[str, Any]:
         return {
@@ -145,3 +167,19 @@ class DpsProbe:
 def probe_filename(name: str, at: datetime) -> str:
     slug = "".join(c if c.isalnum() else "_" for c in name.lower()).strip("_") or "vacuum"
     return f"dps_{slug}_{at.strftime('%Y%m%d-%H%M%S')}.jsonl"
+
+
+def error_state_push(rec: dict[str, Any]) -> bool:
+    """A legacy push saying the robot is in its error state."""
+    params = rec.get("params")
+    if isinstance(params, list) and params and isinstance(params[0], dict):
+        params = params[0]
+    return rec.get("kind") == "notify" and isinstance(params, dict) and params.get("state") == ERROR_STATE
+
+
+def status_fields(ack: Any) -> dict[str, Any]:
+    """`error_code` / `state` from a get_status answer (a list with a dict)."""
+    st = ack[0] if isinstance(ack, list) and ack and isinstance(ack[0], dict) else ack
+    if not isinstance(st, dict):
+        return {"raw": _text(ack)}
+    return {k: st.get(k) for k in ("state", "error_code", "in_cleaning", "battery") if k in st}

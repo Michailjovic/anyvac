@@ -229,3 +229,63 @@ def test_coordinator_finished_dry_room_is_not_incomplete(monkeypatch, clock) -> 
     (finished,) = [d for n, d in coord.hass.bus.events if n == "anyvac_clean_finished"]
     (row,) = finished["rooms_result"]
     assert "incomplete" not in row
+
+
+# docs/55 §6 (1.77.1): the S6 shows a cliff error as `state 12` for under a
+# second, then `paused` — HA only ever sees the pause. A task that ends from a
+# pause (the user sends the robot home) is interrupted, not finished.
+
+def _pause_then(coord, clock, points, end_state, **end_kw):
+    _poll(coord, _device("s6", vacuum_room_name="Hall", status_state="paused", target_segments=[1],
+                         battery=80, _path_dry=points))
+    clock.advance(minutes=1)
+    _poll(coord, _device("s6", status_state=end_state, target_segments=[1], battery=80,
+                         _path_dry=points, **end_kw))
+
+
+def test_coordinator_task_ended_from_a_pause_is_interrupted(monkeypatch, clock) -> None:
+    coord = _new_coordinator(monkeypatch, clock)
+    coord.set_job_rooms("s6", {"Hall"})
+    coord.set_task_item("s6", {"Hall"})
+    part = HALL[: int(len(HALL) * 0.65)]
+    _clean(coord, clock, "s6", part, "Hall", 1)
+    _pause_then(coord, clock, part, "returning_home", transit=True)
+    (finished,) = [d for n, d in coord.hass.bus.events if n == "anyvac_clean_finished"]
+    (row,) = finished["rooms_result"]
+    assert row["incomplete"] is True and row["interrupted"] is True and "stopped_early" not in row
+    assert [d for n, d in coord.hass.bus.events if n == "anyvac_room_done"] == []
+
+
+def test_coordinator_paused_resumed_and_finished_is_done(monkeypatch, clock) -> None:
+    coord = _new_coordinator(monkeypatch, clock)
+    coord.set_job_rooms("s6", {"Hall"})
+    coord.set_task_item("s6", {"Hall"})
+    _clean(coord, clock, "s6", HALL[:HALF], "Hall", 1)
+    _poll(coord, _device("s6", vacuum_room_name="Hall", status_state="paused", target_segments=[1],
+                         battery=80, _path_dry=HALL[:HALF]))
+    clock.advance(minutes=1)
+    _clean(coord, clock, "s6", HALL, "Hall", 1)
+    _poll(coord, _device("s6", status_state="returning_home", transit=True, target_segments=[1],
+                         battery=80, _path_dry=HALL))
+    (finished,) = [d for n, d in coord.hass.bus.events if n == "anyvac_clean_finished"]
+    (row,) = finished["rooms_result"]
+    assert "incomplete" not in row
+    assert [d["room"] for n, d in coord.hass.bus.events if n == "anyvac_room_done"] == ["Hall"]
+
+
+@pytest.mark.asyncio
+async def test_interrupted_dry_room_keeps_the_mop_out(monkeypatch) -> None:
+    rig = Rig(monkeypatch)
+    s6 = rig.add("s6", S6)
+    rig.add("s8", S8, wet=True)
+    runner = await _job(rig, [item("s6", S6, "dry", "Kitchen", 16),
+                              item("s8", S8, "wet", "Kitchen", 19)])
+    s6.data.update(status_state="returning_home")
+    rig.hass.bus.async_fire("anyvac_clean_finished", {"duid": "s6", "vacuum": S6, "rooms_result": [
+        {"room": "Kitchen", "cleaned": True, "active_min": 3.0, "dry": 65,
+         "incomplete": True, "interrupted": True}]})
+    await rig.drain()
+    await rig.dock(s6)
+    dry = next(it for it in runner.items() if it["kind"] == "dry")
+    assert dry["state"] == "blocked" and dry["reason"] == "interrupted"
+    assert rig.hass.services.sent(S8) == []

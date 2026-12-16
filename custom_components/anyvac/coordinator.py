@@ -99,6 +99,11 @@ ERROR_COMPLETE_FLOOR_PCT = 80
 # 7 min at 40 % and stopped on the spot. Dry only: some rooms' mop floor reads
 # low on every pass (Kitchen wet 16 %), so a mop pass is judged by errors only.
 DRY_INCOMPLETE_FLOOR_PCT = 50
+# docs/55 §6: a task that ended from one of these states was interrupted, not
+# finished — the robot stopped (an error it may not report: the S6 shows a
+# cliff error as `state 12` for under a second, then `paused`), and the user
+# or a timeout ended the task from there. Field 2026-12-16.
+INTERRUPTED_END_STATES = {"paused", "idle", "error"}
 # Snapshots further apart than this do not add to the mopping time (a gap is
 # not evidence of mopping).
 MOP_COUNT_GAP_MAX_MIN = 2.0
@@ -3777,6 +3782,14 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             if prev:
                 self._emit_room_done(device, prev, "left")
 
+    def _note_task_end(self, duid: str, prev_state: str | None) -> None:
+        """How the open task ends (docs/55 §6): from active cleaning (the robot
+        finished it) or from a stop (paused / idle / error — interrupted)."""
+        self.__dict__.setdefault("_task_end_state", {})[duid] = prev_state
+
+    def _task_interrupted(self, duid: str) -> bool:
+        return self.__dict__.get("_task_end_state", {}).get(duid) in INTERRUPTED_END_STATES
+
     def _note_task_error(self, device: AnyVacDevice) -> None:
         """The robot stopped on its own error inside a task (docs/55). The room
         it happened in: the confirmed room, else the room the map puts it in,
@@ -3825,6 +3838,12 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             if floors and max(floors.values()) >= ERROR_COMPLETE_FLOOR_PCT:
                 return None
             return code
+        if self._task_interrupted(duid) and room in (self._task_item.get(duid) or ()):
+            # docs/55 §6: the task ended from a stop, the room is not done
+            # unless it was covered all but a little anyway.
+            if floors and max(floors.values()) >= ERROR_COMPLETE_FLOOR_PCT:
+                return None
+            return "interrupted"
         dry = floors.get("dry")
         if dry is not None and "wet" not in floors and dry < DRY_INCOMPLETE_FLOOR_PCT:
             return "stopped_early"
@@ -3957,10 +3976,12 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                         (device.data.get("dock_status") or {}).get("wash_interval_min"),
                     )
                 else:
+                    self._note_task_end(duid, prev_state)
                     self._close_task(device)
         elif was:
             mid_wash.pop(duid, None)
             if self._task_open.get(duid):
+                self._note_task_end(duid, prev_state)
                 self._close_task(device)
             if duid not in self._job_rooms:
                 event = self._task_last.pop(duid, None)
@@ -3993,6 +4014,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         self._task_open[duid] = True
         self._task_rooms_done[duid] = set()
         self.__dict__.setdefault("_task_errors", {})[duid] = []
+        self.__dict__.setdefault("_task_end_state", {}).pop(duid, None)
         self._session_start[duid] = dt_util.utcnow()
         self._session_rooms[duid] = set()
         self._session_confirmed[duid] = set()
@@ -4100,6 +4122,8 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                 row["incomplete"] = True
                 if why == "stopped_early":
                     row["stopped_early"] = True
+                elif why == "interrupted":
+                    row["interrupted"] = True
             for kind in covmod.KINDS:
                 res = run.kind_result(geo, nm, kind) if geo is not None else None
                 if res is not None and res["floor"] >= 5:
