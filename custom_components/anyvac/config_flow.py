@@ -6,7 +6,7 @@ confirmation step and only one instance is allowed.
 
 The options flow carries the opt-ins (legacy mm attributes, live position from
 the local diff and, docs/54, from the cloud while the card is open, with its
-interval) and,
+interval), the DEV error recorder (docs/55 §7) and,
 since 1.66.0, the role of each vacuum (roles.py). Roles are not config entry
 options: they live in the integration's own store (the same one
 ``anyvac.set_vacuum_role`` writes), so the card and this form never disagree
@@ -37,6 +37,7 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
+    DEFAULT_ERROR_RECORDER,
     DEFAULT_EXPOSE_LEGACY_MM,
     DEFAULT_LIVE_CLOUD,
     DEFAULT_LIVE_CLOUD_INTERVAL,
@@ -44,6 +45,7 @@ from .const import (
     DOMAIN,
     LIVE_CLOUD_INTERVAL_MAX,
     LIVE_CLOUD_INTERVAL_MIN,
+    OPT_ERROR_RECORDER,
     OPT_EXPOSE_LEGACY_MM,
     OPT_LIVE_CLOUD,
     OPT_LIVE_CLOUD_INTERVAL,
@@ -154,6 +156,12 @@ class AnyVacOptionsFlow(OptionsFlow):
                             mode=NumberSelectorMode.SLIDER,
                         )
                     ),
+                    vol.Optional(
+                        OPT_ERROR_RECORDER,
+                        default=self.config_entry.options.get(
+                            OPT_ERROR_RECORDER, DEFAULT_ERROR_RECORDER
+                        ),
+                    ): bool,
                 }
             ),
         )

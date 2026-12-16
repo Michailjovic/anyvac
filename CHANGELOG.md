@@ -6,6 +6,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.78.0] - 2026-12-16
+
+Pairs with card 1.77.1 (card unchanged). docs/55 §7.
+
+- **Error recorder (DEV, off by default).** Turn on "Error recorder (DEV)" in
+  the AnyVac options. It listens to what each Roborock V1 robot pushes (local
+  and cloud, the same subscriptions as `anyvac.probe_dps`) and to every status
+  push of the official integration, and keeps the last 3 minutes in memory.
+  When a robot stops in the middle of unfinished work — `paused`, `error` or
+  `idle` right after cleaning, `idle` on its way home without docking, or a
+  legacy push with the error state — it opens an incident: the buffer, the
+  reason, the room, HA's error, and the robot's status asked for at once over
+  the local connection (the error code, if the firmware gives one), then one
+  more minute and the status at the end. Further stops extend it (5 min max).
+  The last 10 incidents are kept in `.storage/anyvac_incidents`.
+  - Event `anyvac_incident` when one opens; `last_incident` attribute on the
+    map sensor (unrecorded).
+  - New service `anyvac.get_incidents` (admin, response only): `records`,
+    `limit`, `clear`.
+  - Field 2026-12-16: a stuck S6 never reports an error to HA, it pauses. The
+    pause is the trigger, so the minute around it is kept for whatever the
+    Roborock app shows.
+
 ## [1.77.1] - 2026-12-16
 
 Pairs with card 1.77.1. docs/55 §6.

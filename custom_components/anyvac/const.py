@@ -62,6 +62,11 @@ LIVE_CLOUD_TIMEOUT_S = 15.0
 # How long one `anyvac.live_view` keeps the cloud fetch going. The card sends
 # one every 60 s while visible, so 90 s survives one late heartbeat.
 LIVE_VIEW_TTL_S = 90.0
+# docs/55 §7 (1.78.0, DEV): always-on error recorder — the last few minutes of
+# what each robot pushes, frozen into an incident when it stops mid-work.
+# Off by default; the user turns it on in the options.
+OPT_ERROR_RECORDER = "error_recorder"
+DEFAULT_ERROR_RECORDER = False
 
 
 # 1.51.8 (plan po auditu, B2): every `.storage` file the integration writes, as
@@ -93,4 +98,5 @@ STORE_KEYS: tuple[str, ...] = (
     "live_unsupported",
     "saved_zones",
     "room_rules",
+    "incidents",
 )

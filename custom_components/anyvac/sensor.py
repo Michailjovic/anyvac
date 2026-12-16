@@ -107,6 +107,8 @@ class AnyVacMapSensor(CoordinatorEntity[AnyVacCoordinator], SensorEntity):
             "role", "role_set", "role_effective",
             # 1.67.0 — setting presets (presets.py).
             "presets", "preset_active", "presets_set",
+            # 1.78.0 — error recorder (docs/55 §7, DEV).
+            "last_incident",
         }
     )
 
@@ -160,6 +162,7 @@ class AnyVacMapSensor(CoordinatorEntity[AnyVacCoordinator], SensorEntity):
             "job_progress": self.coordinator.job_progress,
             "live": self.coordinator.live_for(self._duid),
             "live_stats": self.coordinator.live_stats_for(self._duid),
+            "last_incident": self.coordinator.last_incident(self._duid),
             **self.coordinator.role_attrs(self._duid),
             **self.coordinator.preset_attrs(self._duid),
         }

@@ -1423,6 +1423,46 @@ dump_raw_map:
       selector:
         text:
 
+get_incidents:
+  name: Error recorder incidents (DEV)
+  description: >-
+    DEV (docs/55 §7). Returns the incidents the always-on error recorder kept —
+    the last 10, newest first, each with the reason (paused or stopped in the
+    middle of unfinished work, an error), the room, the robot's status asked
+    for right away, and the pushed messages from about three minutes before to
+    a minute after. Needs the error recorder turned on in the AnyVac options.
+  fields:
+    entity_id:
+      name: Vacuum
+      description: Only this vacuum's incidents. Omit for all.
+      selector:
+        entity:
+          domain: vacuum
+    duid:
+      name: Vacuum (duid)
+      description: Roborock device id, as an alternative to `entity_id`.
+      selector:
+        text:
+    records:
+      name: Include records
+      description: Include the recorded messages (off = summaries only).
+      default: true
+      selector:
+        boolean:
+    limit:
+      name: Limit
+      description: How many incidents to return (1–10).
+      default: 10
+      selector:
+        number:
+          min: 1
+          max: 10
+    clear:
+      name: Clear
+      description: Delete all kept incidents instead of returning them.
+      default: false
+      selector:
+        boolean:
 probe_dps:
   name: Probe pushed messages (debug)
   description: >-

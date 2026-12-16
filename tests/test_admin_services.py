@@ -58,6 +58,7 @@ def test_admin_set_is_exactly_the_file_and_debug_services() -> None:
         "dump_raw_map",
         "probe_map_rate",
         "probe_dps",
+        "get_incidents",
         "detect_floorplan_fiducials",
         "list_assets",
         "upload_asset",

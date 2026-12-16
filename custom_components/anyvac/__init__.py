@@ -93,6 +93,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_on_unload(coordinator.unsubscribe_roborock)
     # docs/48: live position from the robot's local diff while it cleans.
     entry.async_on_unload(coordinator.start_live())
+    # docs/55 §7 (DEV, off by default): the error recorder.
+    if coordinator.error_recorder is not None:
+        entry.async_on_unload(await coordinator.error_recorder.async_start())
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     async_register_services(hass)

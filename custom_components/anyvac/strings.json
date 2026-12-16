@@ -18,13 +18,15 @@
           "expose_legacy_mm_attributes": "Publish legacy millimetre path attributes",
           "live_position_local": "Live position from the local connection",
           "live_position_cloud": "Faster live map over the cloud while the card is open",
-          "live_position_cloud_interval": "Cloud live map interval"
+          "live_position_cloud_interval": "Cloud live map interval",
+          "error_recorder": "Error recorder (DEV)"
         },
         "data_description": {
           "expose_legacy_mm_attributes": "Adds the pre-v2 mm-space path arrays (path, mop_path, path_dry, path_wet) back onto the map sensor. The AnyVac card does not use them — it reads the pixel-space attributes instead — and they add roughly 220 KB per vacuum to every 30-second update sent to your browser. Only turn this on if you have your own automations or templates reading them.",
           "live_position_local": "While a vacuum cleans, ask it over the local connection every few seconds for its position and the newest part of its trace, so the map moves between the official integration's 30-second map updates. Uses no cloud. Turn off if your vacuum misbehaves with it.",
           "live_position_cloud": "For vacuums without the local live position (older firmware, or no local connection): while one of them cleans and an AnyVac card showing it is open, fetch its map from the Roborock cloud every few seconds so the robot moves between the official integration's 30-second updates. Nothing is fetched when no card is open. At 10 s that is about 1–2 MB per minute per cleaning vacuum (the map size depends on the model).",
-          "live_position_cloud_interval": "Seconds between cloud map fetches (5–30). Shorter is smoother and sends more data through the Roborock cloud."
+          "live_position_cloud_interval": "Seconds between cloud map fetches (5–30). Shorter is smoother and sends more data through the Roborock cloud.",
+          "error_recorder": "Experimental. Keeps the last few minutes of what each Roborock vacuum pushes and, when one stops in the middle of unfinished work (paused, error, or idle straight after cleaning or on its way home), saves it as an incident with the room and the robot's status at that moment. Only the last 10 incidents are kept. Read them with anyvac.get_incidents; the map sensor shows the last one as last_incident, and the event anyvac_incident fires when one starts."
         },
         "sections": {
           "vacuum_roles": {

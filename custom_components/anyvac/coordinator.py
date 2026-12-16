@@ -39,7 +39,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from . import coverage as covmod
-from . import homeframe, livediff, localchannel
+from . import errorrec, homeframe, livediff, localchannel
 from . import reach as reachmod
 from . import roles as rolesmod
 from . import presets as presetsmod
@@ -51,6 +51,7 @@ from .const import (
     DEFAULT_EXPOSE_LEGACY_MM,
     DEFAULT_LIVE_CLOUD,
     DEFAULT_LIVE_CLOUD_INTERVAL,
+    DEFAULT_ERROR_RECORDER,
     DEFAULT_LIVE_DIFF,
     DOMAIN,
     LIVE_DIFF_BACKOFF_S,
@@ -66,6 +67,7 @@ from .const import (
     OPT_EXPOSE_LEGACY_MM,
     OPT_LIVE_CLOUD,
     OPT_LIVE_CLOUD_INTERVAL,
+    OPT_ERROR_RECORDER,
     OPT_LIVE_DIFF,
     PATH_MAX_POINTS,
     ROBOROCK_DOMAIN,
@@ -1539,6 +1541,12 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # the robot's local get_dynamic_map_diff. Display only — nothing in the
         # pipeline reads it (docs/48 §1.1).
         self._live_enabled: bool = entry.options.get(OPT_LIVE_DIFF, DEFAULT_LIVE_DIFF)
+        # docs/55 §7 (DEV, off by default): the error recorder.
+        self._incidents_store: Store = Store(hass, 1, f"{DOMAIN}_incidents")
+        self.error_recorder: errorrec.ErrorRecorderHub | None = (
+            errorrec.ErrorRecorderHub(hass, self, self._incidents_store)
+            if entry.options.get(OPT_ERROR_RECORDER, DEFAULT_ERROR_RECORDER) else None
+        )
         self._live: dict[str, livediff.LiveTrail] = {}
         self._live_pub: dict[str, dict[str, Any]] = {}
         self._live_inflight: set[str] = set()
@@ -5437,6 +5445,13 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         """
         duid = getattr(coord, "duid", None)
         self._note_battery_push(duid, coord)
+        rec = self.__dict__.get("error_recorder")
+        if rec is not None:
+            # docs/55 §7: every status push, before the map test below.
+            try:
+                rec.on_status(duid, coord)
+            except Exception as err:  # noqa: BLE001 - a recorder must never break the poll
+                _LOGGER.debug("AnyVac error recorder: %s", err)
         raw = _raw_map_bytes(coord)
         if duid is None or raw is None:
             return
@@ -5452,6 +5467,11 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
     def live_for(self, duid: str) -> dict[str, Any] | None:
         """The `live` attribute of one vacuum's sensor (docs/48 §1.5)."""
         return self._live_pub.get(duid)
+
+    def last_incident(self, duid: str) -> dict[str, Any] | None:
+        """`last_incident` attribute (docs/55 §7); None with the recorder off."""
+        rec = self.__dict__.get("error_recorder")
+        return rec.last_incident(duid) if rec is not None else None
 
     def live_stats_for(self, duid: str) -> dict[str, Any] | None:
         """The `live_stats` attribute (docs/48 follow-up diagnostics).

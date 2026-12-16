@@ -1473,6 +1473,9 @@ class _FakeCoordinatorForSensor:
     def live_for(self, duid: str) -> None:  # docs/48: no live trail here
         return None
 
+    def last_incident(self, duid: str) -> None:  # 1.78.0: error recorder off
+        return None
+
     def live_stats_for(self, duid: str) -> None:
         return None
 

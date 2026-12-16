@@ -113,6 +113,7 @@ SERVICE_DOCK_SELF_CLEAN = "dock_self_clean"
 SERVICE_DOCK_RESOLVE_ERROR = "dock_resolve_error"
 SERVICE_PROBE_MAP_RATE = "probe_map_rate"
 SERVICE_PROBE_DPS = "probe_dps"
+SERVICE_GET_INCIDENTS = "get_incidents"
 SERVICE_SNAPSHOT_FLOORPLAN = "snapshot_map_as_floorplan"
 SERVICE_EXPORT_MAP_GUIDE = "export_map_guide"
 SERVICE_DUMP_RAW_MAP = "dump_raw_map"
@@ -151,6 +152,7 @@ ADMIN_SERVICES: frozenset[str] = frozenset(
         SERVICE_DUMP_RAW_MAP,
         SERVICE_PROBE_MAP_RATE,
         SERVICE_PROBE_DPS,
+        SERVICE_GET_INCIDENTS,
         SERVICE_DETECT_FIDUCIALS,
         SERVICE_LIST_ASSETS,
         SERVICE_UPLOAD_ASSET,
@@ -188,6 +190,7 @@ ALL_SERVICES = (
     SERVICE_DOCK_RESOLVE_ERROR,
     SERVICE_PROBE_MAP_RATE,
     SERVICE_PROBE_DPS,
+    SERVICE_GET_INCIDENTS,
     SERVICE_SNAPSHOT_FLOORPLAN,
     SERVICE_EXPORT_MAP_GUIDE,
     SERVICE_DUMP_RAW_MAP,
@@ -690,6 +693,17 @@ PROBE_DPS_SCHEMA = vol.Schema(
         ),
         vol.Optional("stop", default=False): bool,
         vol.Optional("include_rpc", default=False): bool,
+    }
+)
+
+# docs/55 §7 (1.78.0, DEV): read (or clear) what the error recorder kept.
+GET_INCIDENTS_SCHEMA = vol.Schema(
+    {
+        vol.Optional("entity_id"): str,
+        vol.Optional("duid"): str,
+        vol.Optional("records", default=True): bool,
+        vol.Optional("limit", default=10): vol.All(vol.Coerce(int), vol.Range(min=1, max=10)),
+        vol.Optional("clear", default=False): bool,
     }
 )
 
@@ -2752,6 +2766,25 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
         out["file"] = f"{DEBUG_DUMP_DIR}/{filename}"
         return out
 
+    async def _handle_get_incidents(call: ServiceCall) -> dict[str, Any]:
+        # docs/55 §7: DEV. What the always-on error recorder kept (last 10).
+        recorders = [c.error_recorder for c in _coordinators(hass) if getattr(c, "error_recorder", None)]
+        if not recorders:
+            raise HomeAssistantError(
+                "anyvac.get_incidents: the error recorder is off — turn it on in "
+                "Settings → Devices & services → AnyVac → Configure"
+            )
+        duid = None
+        if call.data.get("duid") or call.data.get("entity_id"):
+            duid = _resolve_target_duid(hass, call)
+        if call.data["clear"]:
+            return {"cleared": sum(r.clear() for r in recorders)}
+        incidents: list[dict[str, Any]] = []
+        for rec in recorders:
+            incidents.extend(rec.list_incidents(duid, records=call.data["records"],
+                                                limit=call.data["limit"]))
+        return {"incidents": incidents[: call.data["limit"]]}
+
     async def _handle_probe_map_rate(call: ServiceCall) -> dict[str, Any]:
         # docs/47 §4: DEBUG/DIAGNOSTIC ONLY. Measures; changes nothing the card
         # or the pipeline reads (the extra fetches only refresh the library's
@@ -3475,6 +3508,7 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
         (SERVICE_DUMP_RAW_MAP, _handle_dump_raw_map, DUMP_RAW_MAP_SCHEMA, SupportsResponse.ONLY),
         (SERVICE_PROBE_MAP_RATE, _handle_probe_map_rate, PROBE_MAP_RATE_SCHEMA, SupportsResponse.ONLY),
         (SERVICE_PROBE_DPS, _handle_probe_dps, PROBE_DPS_SCHEMA, SupportsResponse.ONLY),
+        (SERVICE_GET_INCIDENTS, _handle_get_incidents, GET_INCIDENTS_SCHEMA, SupportsResponse.ONLY),
         (SERVICE_SNAP_WALL_CORNER, _handle_snap_wall_corner, SNAP_WALL_CORNER_SCHEMA, SupportsResponse.ONLY),
         (SERVICE_DETECT_FIDUCIALS, _handle_detect_fiducials, DETECT_FIDUCIALS_SCHEMA, SupportsResponse.ONLY),
         (SERVICE_LIST_ASSETS, _handle_list_assets, LIST_ASSETS_SCHEMA, SupportsResponse.ONLY),
