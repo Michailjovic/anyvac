@@ -33,6 +33,37 @@ _LOGGER = logging.getLogger(__name__)
 # the first capable robot (same rule as the card's _assignByCap).
 DEFAULT_ROOM_MIN = 15.0
 
+# docs/54 B3 (1.72.0): confidence of a learned estimate. `err` is the rolling
+# relative prediction error the coordinator keeps per estimate (`__stats`).
+ERR_NO_ESTIMATE = 0.5  # the default guess
+ERR_ONE_SAMPLE = 0.3  # learned once, its error not measured yet
+ERR_FLOOR = 0.05
+CONF_HIGH_ERR = 0.12
+CONF_HIGH_N = 3
+CONF_MEDIUM_ERR = 0.25
+CONF_ORDER = ("none", "low", "medium", "high")
+
+
+def confidence_of(stats: dict[str, Any] | None, learned: bool) -> tuple[str, float]:
+    """(level, relative error) of one estimate (docs/54 B3)."""
+    if not learned:
+        return "none", ERR_NO_ESTIMATE
+    n = int((stats or {}).get("n") or 0)
+    err = (stats or {}).get("err")
+    if n < 2 or not isinstance(err, (int, float)):
+        return "low", ERR_ONE_SAMPLE
+    err = max(float(err), ERR_FLOOR)
+    if n >= CONF_HIGH_N and err <= CONF_HIGH_ERR:
+        return "high", err
+    if err <= CONF_MEDIUM_ERR:
+        return "medium", err
+    return "low", err
+
+
+def worst_confidence(levels: list[str]) -> str | None:
+    known = [lv for lv in levels if lv in CONF_ORDER]
+    return min(known, key=CONF_ORDER.index) if known else None
+
 # Wall-clock cost of one mop-wash episode during a wet pass (docs/23 §6): the
 # dock positions itself (~15s) then washes (~2min), field-observed in docs/17
 # ("wash je vždy viditelný"). Room-time estimates (`rooms_estimate`) deliberately
@@ -125,8 +156,8 @@ def battery_need(r: dict[str, Any], it: dict[str, Any], place: str | None) -> fl
     """% one queue item takes: travel there + the room, at the robot's drain
     for that kind and fan speed (docs/53 §5). 0 without a battery model."""
     bat = r.get("bat")
-    if bat is None:
-        return 0.0
+    if bat is None or it.get("kind") == "wait":
+        return 0.0  # a wait is spent in the dock (docs/54 B6)
     trav = 0.0 if it.get("here") else travel_minutes(r.get("transit"), place, it.get("rooms") or [])
     return (trav + max(float(it.get("est_min") or 0.0), 0.0)) * bat.drain_rate(it.get("kind"), it.get("fan"))
 
@@ -214,6 +245,17 @@ Between two items of a room-by-room
             pending.remove(it)
             kind = it.get("kind")
             rooms = it.get("rooms") or []
+            if kind == "wait":
+                # docs/54 B6: home (if not there) and wait — no task, no wash,
+                # the next item starts from the dock.
+                if not it.get("here") and place != "dock":
+                    t += travel_minutes(transit, place, ["dock"])
+                    place = "dock"
+                start = t
+                t = start + max(float(it.get("est_min") or 0.0), 0.0)
+                times[it["id"]] = (start, t)
+                first = False
+                continue
             if battery is not None and not it.get("here"):
                 need = battery_need(r, it, place)
                 if needs_charge(battery, need):
@@ -291,6 +333,18 @@ Between two items of a room-by-room
     return times
 
 
+def _utcnow() -> Any:
+    from homeassistant.util import dt as dt_util
+
+    return dt_util.utcnow()
+
+
+def _parse_iso(val: Any) -> Any:
+    from homeassistant.util import dt as dt_util
+
+    return dt_util.parse_datetime(str(val)) if val else None
+
+
 def item_pct(dd: dict[str, Any], it: dict[str, Any]) -> int:
     """Live % of an active queue item from the room-completion tracker."""
     prog = dd.get("rooms_progress") or {}
@@ -319,9 +373,13 @@ def live_robot_model(
             prev_kind = it.get("kind")
             continue
         est = float(it.get("est_min") or 0.0)
-        if st == "active":
+        if st == "active" and it.get("type") == "wait":
+            # What is left of the wait's minutes (0 for an entity-only wait).
+            end = _parse_iso(it.get("wait_until"))
+            est = max(0.0, (end - _utcnow()).total_seconds() / 60.0) if end else 0.0
+        elif st == "active":
             est *= 1 - min(item_pct(dd, it), 100) / 100
-        row = {"id": it["id"], "kind": it.get("kind"), "rooms": it.get("rooms") or [], "est_min": est,
+        row = {"id": it["id"], "kind": it.get("kind"), "type": it.get("type"), "rooms": it.get("rooms") or [], "est_min": est,
                "fan": str(it["fan_speed"]).lower() if it.get("fan_speed") else None}
         if st in ("active", "sent"):
             row["here"] = True  # in the room or on its way: no travel left to model
@@ -486,6 +544,33 @@ class CleanPlanner:
         except KeyError:
             return room
         return next((n for n, s in own.items() if s == seg), room)
+
+    def _estimate_key(
+        self, duid: str, room: str, kind: str, route: str | None = None
+    ) -> tuple[str, str] | None:
+        """(room name, estimate key) of the learned estimate `_estimate` uses,
+        or None without one."""
+        ests = (self.coord.rooms_estimate.get(duid)) or {}
+        rec = ests.get(room)
+        if not rec and self._paired_names():
+            rec = ests.get(self._own_room_name(duid, room))
+        rec = rec or {}
+        room_key = room if room in ests else self._own_room_name(duid, room) if self._paired_names() else room
+        for k in ((f"wet@{str(route).lower()}" if kind == "wet" and route else None), kind, "dry", "wet"):
+            if k and rec.get(k):
+                return room_key, k
+        return None
+
+    def estimate_confidence(
+        self, duid: str, room: str, kind: str, route: str | None = None
+    ) -> tuple[str, float]:
+        """docs/54 B3: (level, relative error) of the estimate of one room."""
+        found = self._estimate_key(duid, room, kind, route)
+        if found is None:
+            return confidence_of(None, False)
+        stats_of = getattr(self.coord, "estimate_stats", None)
+        stats = stats_of(duid, found[0], found[1]) if callable(stats_of) else None
+        return confidence_of(stats, True)
 
     def _estimate(
         self, duid: str, room: str, kind: str, repeat: int = 1, route: str | None = None
@@ -727,14 +812,35 @@ class CleanPlanner:
                 start, finish = times[it["id"]]
                 for room in it["rooms"]:
                     room_finish[it["kind"]][room] = finish
+                route = self._settings_for_duid(settings, it["kind"], duid).get("mop_mode") if it["kind"] == "wet" else None
                 rows.append({
                     "room": it["rooms"][0] if len(it["rooms"]) == 1 else None,
                     "rooms": it["rooms"], "kind": it["kind"],
                     "start_min": round(start, 1), "finish_min": round(finish, 1),
+                    "confidence": worst_confidence(
+                        [self.estimate_confidence(duid, rm, it["kind"], route)[0] for rm in it["rooms"]]
+                    ),
                 })
         eta = max((f for _, f in times.values()), default=0.0)
+        # docs/54 B3: the uncertainty of the robot that finishes last.
+        levels: list[str] = []
+        band_of: dict[str, float] = {}
+        end_of: dict[str, float] = {}
+        for duid, r in robots.items():
+            sq = 0.0
+            for it in r["items"]:
+                route = self._settings_for_duid(settings, it["kind"], duid).get("mop_mode") if it["kind"] == "wet" else None
+                errs = [self.estimate_confidence(duid, room, it["kind"], route) for room in it["rooms"]]
+                levels.extend(lv for lv, _ in errs)
+                err = max((e for _, e in errs), default=ERR_NO_ESTIMATE)
+                sq += (float(it.get("est_min") or 0.0) * err) ** 2
+                end_of[duid] = max(end_of.get(duid, 0.0), times[it["id"]][1])
+            band_of[duid] = sq ** 0.5
+        last = max(end_of, key=lambda d: end_of[d], default=None)
         return {
             "eta_min": round(eta),
+            "eta_band_min": round(band_of.get(last, 0.0)) if last else 0,
+            "confidence": worst_confidence(levels),
             "timeline": room_finish,
             "queues": queues,
             # Kept for older cards: the room order no longer depends on the app.
@@ -1027,7 +1133,7 @@ class CleanPlanner:
         """One queue item: everything the job runner needs to send it, check
         it was taken and re-apply the settings after the firmware reset them
         (docs/52 §3.3)."""
-        return {
+        out = {
             "id": item_id,
             "vacuum": self.entity_of.get(duid),
             "duid": duid,
@@ -1038,4 +1144,17 @@ class CleanPlanner:
             "segments": [self._segment_for(duid, r) for r in rooms],
             **self.settings_fields(duid, kind, settings),
             "est_min": round(sum(self._item_estimate(duid, r, kind, settings) for r in rooms), 1),
+        }
+        out.update(self.item_confidence(duid, kind, rooms, (out.get("expect") or {}).get("mop_mode")))
+        return out
+
+    def item_confidence(
+        self, duid: str, kind: str, rooms: list[str], route: str | None = None
+    ) -> dict[str, Any]:
+        """docs/54 B3: `confidence` (worst of the rooms) and `est_err` (largest
+        relative error) of one queue item."""
+        found = [self.estimate_confidence(duid, r, kind, route) for r in rooms]
+        return {
+            "confidence": worst_confidence([lv for lv, _ in found]),
+            "est_err": round(max((e for _, e in found), default=ERR_NO_ESTIMATE), 3),
         }

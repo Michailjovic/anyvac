@@ -149,3 +149,59 @@ def test_a_room_under_way_keeps_its_real_start(monkeypatch) -> None:
     assert c.job_progress["queues"]["vacuum.s6"]["items"][0]["start_at"] == took
     sent = c.job_progress["queues"]["vacuum.s8"]["items"][0]
     assert sent["start_at"] == (T0 + timedelta(minutes=9)).isoformat(timespec="seconds")
+
+
+def test_overrun_reaches_the_card(monkeypatch) -> None:
+    """docs/54 B2: a room running long carries `overrun` and by how much."""
+    clock = _Clock(T0 + timedelta(minutes=20))
+    c = _coord(monkeypatch, clock)
+    c.data = {"s6": SimpleNamespace(data={"rooms_progress": {}})}
+    c.set_job_state(_state(_queues(
+        [_it("b", "Living", "dry", "active", 10, accepted_at=T0.isoformat(),
+             overrun_at=(T0 + timedelta(minutes=16)).isoformat(), overrun_est=10.0)],
+        [],
+    )))
+    row = c.job_progress["queues"]["vacuum.s6"]["items"][0]
+    assert row["overrun"] is True and row["overrun_min"] == 10.0
+
+
+def test_finish_band_counts_only_what_is_left(monkeypatch) -> None:
+    """docs/54 B3: the band of the robot that ends last, from the remaining
+    minutes of its open items (a room under way only its unfinished part)."""
+    clock = _Clock(T0 + timedelta(minutes=5))
+    c = _coord(monkeypatch, clock)
+    c.data = {"s6": SimpleNamespace(data={"rooms_progress": {"Living": {"dry_pct": 50}}})}
+    c.set_job_state(_state(_queues(
+        [_it("a", "Living", "dry", "active", 20, accepted_at=T0.isoformat(), est_err=0.2, confidence="medium"),
+         _it("b", "Hall", "dry", "queued", 10, est_err=0.3, confidence="low"),
+         _it("c", "Done", "dry", "done", 50, est_err=0.5, confidence="none")],
+        [],
+    )))
+    jp = c.job_progress
+    # (20 × 50 % left × 0.2)² + (10 × 0.3)² = 4 + 9 → √13 ≈ 3.6
+    assert jp["finish_band_min"] == 4
+    assert jp["confidence"] == "low"  # the done room no longer counts
+
+
+def test_wait_and_zone_rows(monkeypatch) -> None:
+    """docs/54 B6: a wait counts its minutes left, an entity-only wait leaves
+    the finish time open, and both rows say what they are."""
+    clock = _Clock(T0)
+    c = _coord(monkeypatch, clock)
+    c.data = {}
+    wait = {"id": "w1", "type": "wait", "kind": "wait", "room": None, "rooms": [], "state": "active",
+            "est_min": 20.0, "wait_min": 20.0, "accepted_at": T0.isoformat(),
+            "wait_until": (T0 + timedelta(minutes=20)).isoformat()}
+    zone = {"id": "z1", "type": "zone", "kind": "dry", "room": None, "rooms": [], "state": "queued",
+            "est_min": 6.0, "zones": ["Sofa"]}
+    c.set_job_state(_state(_queues([], [wait, zone])))
+    clock.now = T0 + timedelta(minutes=5)
+    jp = c.job_progress
+    rows = {r["id"]: r for r in jp["queues"]["vacuum.s8"]["items"]}
+    assert rows["w1"]["type"] == "wait" and rows["w1"]["wait_min"] == 20.0
+    assert rows["z1"]["zones"] == ["Sofa"]
+    from custom_components.anyvac.planner import CHAIN_GAP_MIN
+    assert jp["eta_min_left"] == pytest.approx(15 + CHAIN_GAP_MIN + 6, abs=0.1)  # wait in the dock, then the zone
+    assert jp["open_wait"] is False
+    wait.update(wait_min=None, wait_until=None, until={"entity_id": "input_boolean.dinner", "state": "off"}, est_min=0.0)
+    assert c.job_progress["open_wait"] is True

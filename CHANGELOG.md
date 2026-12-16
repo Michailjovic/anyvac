@@ -6,6 +6,159 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.76.0] - 2026-12-16
+
+Pairs with card 1.76.0. docs/54 B1.
+
+- **Room rules.** A room is skipped while a Home Assistant entity is in a
+  given state (`anyvac.set_room_rule` `{room, entity_id, state, action,
+  resume}` / `anyvac.remove_room_rule`; up to 4 per room, by room name, for
+  every vacuum; `.storage/anyvac_room_rules`).
+  - When a job is built (`anyvac.clean`, `anyvac.plan`, `edit_job add`) a
+    room with an active rule is left out; the plan answers `skipped`
+    `[{room, entity_id, state, action}]`, a started job carries a warning per
+    skipped room. `ignore_rules: true` overrides for one call; a clean whose
+    every room is held is refused with the reason.
+  - During a job the runner follows the rules' entities: `skip` holds the
+    room's waiting passes (blocked, reason `rule`), `stop` also leaves the one
+    under way (pause, then the next room or home; nothing is learned from the
+    cut room). With `resume` (default) the held passes return to the queue
+    when the rule lets go. Each change fires `anyvac_room_rule` `{job_id,
+    room, entity_id, state, action, active, items}`. A rule set during a job
+    applies at once; a restored job checks the rules again.
+  - The map sensor publishes `room_rules` `{room: [rule + active]}` (not
+    recorded), republished the moment a rule's entity changes.
+- Tests: 5 new, 708 tests.
+
+## [1.75.0] - 2026-12-16
+
+Pairs with card 1.75.0. docs/54 B6.
+
+- **A wait as a queue item.** `anyvac.edit_job` `wait` `{vacuum, minutes?,
+  entity_id?, state?, index?}`: when the vacuum is free after the item
+  before it, the wait starts — nothing is sent, the robot sits in (or drives
+  to) the dock and charges. It ends when its minutes (1–240) are up or the
+  entity reaches the state, whichever comes first (the entity is followed by
+  its state events, 30 s fallback), or by hand (`end_wait`). A job with a
+  wait stays open. The timing model counts the minutes in the dock (travel
+  home first); a wait on an entity alone counts 0 and `job_progress` says
+  `open_wait: true`.
+- **Saved zones as a queue item.** `edit_job` `zones` `{vacuum, names,
+  kind?, index?}`: 1–5 saved zones (docs/54 B5) as one item, one
+  `app_zoned_clean` with the pass settings of `kind` (default dry). Accepted
+  when the robot starts cleaning (no segments to compare), done with the
+  task. Rough time = area × passes × 1 min/m², not learned; the zone is
+  outside the job's rooms, so nothing is learned from it. Without a running
+  job, `zones` starts one. `anyvac_run_finished` lists them as `zones`.
+- Waits and zones keep their place in the queue — the re-planning
+  (docs/53 §4.4) never moves them. `remove_items` takes any queued item (or a
+  running wait) out by id. `job_progress` rows carry `type`, `zones`,
+  `wait_min`, `until`, `wait_until`, `ended_by`.
+- Tests: 6 new, 703 tests.
+
+## [1.74.0] - 2026-12-15
+
+Pairs with card 1.74.0. docs/54 B5.
+
+- **Saved zones.** Named rectangles per vacuum, kept in the robot's own mm
+  (`.storage/anyvac_saved_zones`), like the service points:
+  - `anyvac.set_saved_zone` — corners as for `zone_clean` (map % or
+    `frame: "home"` px), `name`, `repeat` 1–3; the same name replaces,
+    `from_name` renames (no corners) or moves (with corners, keeping the
+    passes). Up to 12 per vacuum, at least 100 mm on a side.
+  - `anyvac.clean_saved_zones` — `names` (1–5, one `app_zoned_clean`),
+    optional `repeat`. Refused while the vacuum still has rooms in a running
+    job, as `go_to_service_point`.
+  - `anyvac.remove_saved_zone` — one or all.
+  - Sensor attribute `saved_zones` (not recorded): mm, `px` (image px, v2),
+    `home_px` (v3) and the `room` holding the zone's centre; published right
+    after a change.
+- A zone as an item of a job's queue comes with docs/54 B6.
+- Tests: 6 new, 697 tests.
+
+## [1.73.0] - 2026-12-15
+
+Pairs with card 1.73.0. docs/54 B4.
+
+- **Battery health.** New sensor attribute `battery_health` (not recorded):
+  - **cycles** — every drop of the battery level (the Roborock push, the map
+    snapshot only for a robot whose pushes do not reach us) adds to a
+    discharge counter; charging adds nothing, a jump of more than 10 % (Home
+    Assistant down) is a gap. Cycles = counter ÷ 100, from `since` — the
+    Roborock API gives no cycle count. The last level is saved, a restart
+    counts nothing twice.
+  - **health** — the first 5 drain samples of each key (`dry@max`,
+    `wet@off`, …) are fixed as the robot's start; with 5 more after it,
+    `pct = 100 × start / latest 5` (a worn battery loses its percent
+    faster). Overall = weighted by samples; `learning` / `ok` (≥ 85) /
+    `worn` (≥ 70) / `replace`. The samples kept since 1.65.0 give the start
+    right after the update.
+  - **charging** `lo` / `hi` and new `deep`: the part of a charge that
+    started below 29 %, measured up to 30 %. Information only, the planner
+    still reads `lo` / `hi`.
+- `anyvac_run_finished.battery_used` is the growth of the discharge counter
+  over the robot's run (it was start − end, which a charge between two rooms
+  lowered). `anyvac_job_finished` gains `battery_used` `{vacuum: %}`.
+- Tests: 6 new, 691 tests.
+
+## [1.72.0] - 2026-12-15
+
+Pairs with card 1.72.0. docs/54 B3.
+
+- **How far a learned room time can be trusted.** Each time a room's time is
+  learned, the new sample is compared with the estimate it replaces; the
+  rolling relative error (weight 0.4, like the estimate) and the sample count
+  are kept per vacuum, room and key (`dry`, `wet`, `wet@<route>`) in the
+  estimate store (`__stats`, no new file). `reset_learning` clears them with
+  the estimates.
+- **Levels:** `none` without a learned time (50 % error assumed), `low` with
+  one sample (30 %), then `high` (≥ 3 samples, ≤ 12 %), `medium` (≤ 25 %) or
+  `low`; the error never counts below 5 %.
+- **The band:** an item's uncertainty is its minutes × error; a robot's is
+  the root of the sum of squares; the job's is that of the robot that ends
+  last. `anyvac.plan` / `anyvac.clean` answer with `eta_band_min` and
+  `confidence` (weakest level in the plan); queue items carry `confidence`
+  and `est_err`. `job_progress` adds `finish_band_min` (from what is left —
+  of the room under way only its unfinished part) and `confidence`.
+- New sensor attribute `rooms_estimate_confidence`
+  `{room: {key: {n, err, level}}}` (not recorded).
+- Tests: 5 new, 685 tests.
+
+## [1.71.0] - 2026-12-15
+
+Pairs with card 1.71.0. docs/54 B2.
+
+- **New event `anyvac_room_overrun`.** A room of an AnyVac job that runs
+  clearly longer than learned — max(1.5 × its learned time, learned time +
+  3 min), passes included — fires once with `job_id`, `vacuum` (name),
+  `entity_id`, `duid`, `room`, `rooms`, `kind`, `est_min`, `elapsed_min`,
+  `started_at`. Only while the robot actually cleans (not paused, washing
+  the mop or in an error, which has its own message), and only for rooms
+  with a learned time: the default guess is no yardstick. A timer is set for
+  the limit, so it does not wait for the next poll. Retrying a room clears it.
+- `job_progress` rows of the room under way carry `overrun: true` and
+  `overrun_min` (minutes past the learned time) for the card.
+- **New bundled blueprint "AnyVac — Room running long"** (installed like the
+  other three; `{{ vacuum }}`, `{{ room }}`, `{{ kind }}`, `{{ est_min }}`,
+  `{{ elapsed_min }}`).
+- Tests: 6 new, 680 tests.
+
+## [1.70.1] - 2026-12-15
+
+Pairs with card 1.70.0 (no card change). From the field test of 1.70.0
+(06:38, S6 living room + S7 MaxV corridor, quiet, card open): the cloud live
+map worked on both, 0 failures (S6 ~162 kB / ~230 ms, S7 ~311 kB / ~205 ms).
+
+- **"No local diff" is remembered across restarts.** S7 MaxV answers the
+  local diff without data, so the live poller gives up only after 20 such
+  answers — a minute into every clean after a restart, and only then did
+  the cloud live map take over. The verdict (and its reason) is now stored
+  and loaded at start, so the cloud takes over at once. Entries older than
+  30 days are probed again, so a firmware update that adds the diff is
+  noticed. New store `anyvac_live_unsupported` (removed with the integration
+  like the others). `live_stats` shows `unsupported_since`.
+- Tests: 1 new, 674 tests.
+
 ## [1.70.0] - 2026-12-15
 
 Pairs with card 1.70.0 (the card sends the new `anyvac.live_view`). docs/54

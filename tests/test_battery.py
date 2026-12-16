@@ -108,7 +108,7 @@ def test_short_segments_teach_nothing(monkeypatch) -> None:
     co._note_battery(_dev(battery=80))
     now[0] = t0 + timedelta(minutes=2)
     co._note_battery(_dev(battery=78, in_cleaning=False, status_state="charging"))
-    assert co._battery_learned == {}
+    assert "drain" not in co._battery_learned.get("s6", {}) and "charge" not in co._battery_learned.get("s6", {})
 
 
 def test_timing_model_charges_when_the_next_room_does_not_fit() -> None:

@@ -79,6 +79,11 @@ clean:
       example: '["vacuum.s6_kitchen"]'
       selector:
         object:
+    ignore_rules:
+      name: Ignore room rules
+      description: Plan the rooms even where a room rule holds them now (docs/54 B1).
+      selector:
+        boolean:
 
 plan:
   name: Plan (preview)
@@ -143,6 +148,11 @@ plan:
       example: '["vacuum.s6_kitchen"]'
       selector:
         object:
+    ignore_rules:
+      name: Ignore room rules
+      description: Plan the rooms even where a room rule holds them now (docs/54 B1).
+      selector:
+        boolean:
 
 goto:
   name: Pin & go
@@ -319,6 +329,221 @@ remove_service_point:
         Name of the service point, unique per vacuum (up to 40 characters).
       selector:
         text:
+
+set_saved_zone:
+  name: Save zone
+  description: >-
+    Save a named zone for a vacuum (kept in the robot's own mm). Corners like
+    zone_clean — percent of the robot's map, or frame "home" with home-frame
+    px. With from_name and no corners the zone is renamed; with corners it is
+    moved. Up to 12 zones per vacuum.
+  fields:
+    entity_id:
+      name: Vacuum
+      description: The vacuum. Omit if `duid` is given instead.
+      selector:
+        entity:
+          domain: vacuum
+    duid:
+      name: Vacuum (duid)
+      description: Roborock device id, as an alternative to `entity_id`.
+      selector:
+        text:
+    name:
+      name: Name
+      description: Name of the zone, unique per vacuum (up to 40 characters).
+      required: true
+      selector:
+        text:
+    from_name:
+      name: Current name
+      description: Existing zone to rename (no corners) or move (with corners).
+      selector:
+        text:
+    repeat:
+      name: Passes
+      description: Passes when the zone is cleaned (1-3). Moving keeps the old value.
+      selector:
+        number:
+          min: 1
+          max: 3
+    frame:
+      name: Frame
+      description: '"robot" (percent of the robot map, default) or "home" (home-frame px).'
+      selector:
+        select:
+          options:
+            - robot
+            - home
+    x1_pct:
+      name: x1_pct
+      description: First corner, percent of the map width.
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 0.1
+          mode: box
+    y1_pct:
+      name: y1_pct
+      description: First corner, percent of the map height.
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 0.1
+          mode: box
+    x2_pct:
+      name: x2_pct
+      description: Second corner, percent of the map width.
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 0.1
+          mode: box
+    y2_pct:
+      name: y2_pct
+      description: Second corner, percent of the map height.
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 0.1
+          mode: box
+    x1_home_px:
+      name: x1_home_px
+      description: Home-frame px (with frame "home").
+      selector:
+        number:
+          mode: box
+    y1_home_px:
+      name: y1_home_px
+      description: Home-frame px (with frame "home").
+      selector:
+        number:
+          mode: box
+    x2_home_px:
+      name: x2_home_px
+      description: Home-frame px (with frame "home").
+      selector:
+        number:
+          mode: box
+    y2_home_px:
+      name: y2_home_px
+      description: Home-frame px (with frame "home").
+      selector:
+        number:
+          mode: box
+
+clean_saved_zones:
+  name: Clean saved zones
+  description: >-
+    Clean one or more of a vacuum's saved zones (up to 5) with one command.
+    Refused while the vacuum still has rooms in a running job.
+  fields:
+    entity_id:
+      name: Vacuum
+      description: The vacuum. Omit if `duid` is given instead.
+      selector:
+        entity:
+          domain: vacuum
+    duid:
+      name: Vacuum (duid)
+      description: Roborock device id, as an alternative to `entity_id`.
+      selector:
+        text:
+    names:
+      name: Zones
+      description: Names of the saved zones (one or a list).
+      required: true
+      selector:
+        object:
+    repeat:
+      name: Passes
+      description: Override the zones' saved passes (1-3).
+      selector:
+        number:
+          min: 1
+          max: 3
+
+remove_saved_zone:
+  name: Remove saved zone
+  description: Delete a vacuum's saved zone, or all of them when no name is given.
+  fields:
+    entity_id:
+      name: Vacuum
+      description: The vacuum. Omit if `duid` is given instead.
+      selector:
+        entity:
+          domain: vacuum
+    duid:
+      name: Vacuum (duid)
+      description: Roborock device id, as an alternative to `entity_id`.
+      selector:
+        text:
+    name:
+      name: Name
+      description: Name of the zone.
+      selector:
+        text:
+
+set_room_rule:
+  name: Set room rule
+  description: >-
+    Skip a room while an entity is in a given state (e.g. the bedroom door
+    closed). Holds for every vacuum. action "skip" holds the room's waiting
+    passes, "stop" also leaves the one under way; with resume they come back
+    when the rule lets go during the job. The same entity in a room replaces
+    its rule; up to 4 per room.
+  fields:
+    room:
+      name: Room
+      description: Room name as in the Roborock app.
+      required: true
+      selector:
+        text:
+    entity_id:
+      name: Entity
+      description: The entity the rule watches.
+      required: true
+      selector:
+        entity:
+    state:
+      name: State
+      description: The state that holds the room (e.g. "off", "on", "home").
+      required: true
+      selector:
+        text:
+    action:
+      name: Action
+      description: '"skip" (default) or "stop" (also leave the room under way).'
+      selector:
+        select:
+          options:
+            - skip
+            - stop
+    resume:
+      name: Resume
+      description: Put the held passes back into the queue when the rule lets go during the job (default on).
+      selector:
+        boolean:
+
+remove_room_rule:
+  name: Remove room rule
+  description: Delete a room's rule on an entity, or all of the room's rules.
+  fields:
+    room:
+      name: Room
+      description: Room name.
+      required: true
+      selector:
+        text:
+    entity_id:
+      name: Entity
+      description: The rule's entity; without it every rule of the room.
+      selector:
+        entity:
 
 go_to_service_point:
   name: Go to service point
@@ -521,6 +746,39 @@ edit_job:
         Preset of the added rooms, as in `anyvac.clean`.
       selector:
         object:
+    wait:
+      name: Add a wait
+      description: >-
+        A wait in a vacuum's queue: `{vacuum, minutes?, entity_id?, state?,
+        index?}` — ends after the minutes (1-240) or when the entity reaches
+        the state, whichever comes first. The robot waits in the dock.
+      example: '{"vacuum": "vacuum.s8", "entity_id": "input_boolean.dinner", "state": "off"}'
+      selector:
+        object:
+    zones:
+      name: Add saved zones
+      description: >-
+        Saved zones of a vacuum as one queue item: `{vacuum, names, kind?,
+        index?}` (kind dry/wet, default dry). Without a running job this
+        starts one.
+      example: '{"vacuum": "vacuum.s6", "names": ["Under the sofa"]}'
+      selector:
+        object:
+    end_wait:
+      name: End wait
+      description: Queue item ids of waits to end now (a queued wait is dropped).
+      selector:
+        object:
+    remove_items:
+      name: Remove items
+      description: Queue item ids to take out (a queued item of any type, or a running wait).
+      selector:
+        object:
+    ignore_rules:
+      name: Ignore room rules
+      description: Plan the rooms even where a room rule holds them now (docs/54 B1).
+      selector:
+        boolean:
 
 cancel:
   name: Cancel

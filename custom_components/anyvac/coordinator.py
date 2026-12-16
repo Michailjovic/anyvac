@@ -44,6 +44,8 @@ from . import reach as reachmod
 from . import roles as rolesmod
 from . import presets as presetsmod
 from . import battery as batterymod
+from . import rules as rulesmod
+from . import zones as zonesmod
 from . import transit as transitmod
 from .const import (
     DEFAULT_EXPOSE_LEGACY_MM,
@@ -59,6 +61,7 @@ from .const import (
     LIVE_CLOUD_INTERVAL_MIN,
     LIVE_CLOUD_TIMEOUT_S,
     LIVE_DIFF_TIMEOUT_S,
+    LIVE_UNSUPPORTED_RECHECK_DAYS,
     LIVE_VIEW_TTL_S,
     OPT_EXPOSE_LEGACY_MM,
     OPT_LIVE_CLOUD,
@@ -1376,6 +1379,10 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # Learned clean-time estimates kept PER VACUUM (cleaning speeds differ between
         # models, so they are never shared): {duid: {room_name: {dry: min, wet: min}}}
         self._estimates: dict[str, dict[str, dict[str, float]]] = {}
+        # docs/54 B3: per estimate {n, err} — samples and the rolling relative
+        # error of the estimate against each new sample. Saved with the
+        # estimates (`__stats`).
+        self._est_stats: dict[str, dict[str, dict[str, dict[str, float]]]] = {}
         # Room-done detection (orchestrator real-time signal): debounce a room change
         # over consecutive polls so a momentary boundary cross does not fire.
         self._raw_room: dict[str, str | None] = {}
@@ -1449,6 +1456,14 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # the robot's OWN mm — what `app_goto_target` takes, so going there
         # needs no conversion. Persisted across restarts.
         self._sp_store: Store = Store(hass, 1, f"{DOMAIN}_service_points")
+        # docs/54 B5: saved zones per vacuum, robot mm.
+        self._zone_store: Store = Store(hass, 1, f"{DOMAIN}_saved_zones")
+        self._saved_zones: dict[str, list[dict[str, Any]]] = {}
+        # docs/54 B1: room rules by room name, for every vacuum.
+        self._rules_store: Store = Store(hass, 1, f"{DOMAIN}_room_rules")
+        self._room_rules: dict[str, list[dict[str, Any]]] = {}
+        self._rule_ents: frozenset[str] = frozenset()
+        self._rule_unsub: Any = None
         # docs/53 §3: travel between rooms. Default from the floor of the map
         # (`transit.floor_minutes`, computed in the executor when the map
         # changes), measured transits on top (last 5 per robot and pair, low median).
@@ -1549,9 +1564,14 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             for name in ("clean_started", "clean_finished", "run_finished")
         ]
         # Robots whose firmware rejects get_dynamic_map_diff ("method not
-        # recognized" — S6, field-caught 2026-10-08). Never polled again until
-        # HA restarts: retrying every 60 s would only produce the same error.
+        # recognized" — S6, field-caught 2026-10-08) or never give a diff (S7
+        # MaxV). Not polled again — retrying every 60 s would only produce the
+        # same answer; since 1.70.1 remembered across restarts (re-checked
+        # after LIVE_UNSUPPORTED_RECHECK_DAYS).
         self._live_unsupported: set[str] = set()
+        # 1.70.1: persisted {duid: {"reason", "at"}} — see LIVE_UNSUPPORTED_RECHECK_DAYS.
+        self._live_unsupported_meta: dict[str, dict[str, str]] = {}
+        self._live_unsupported_store: Store = Store(hass, 1, f"{DOMAIN}_live_unsupported")
         self._live_nodiff: dict[str, int] = {}  # consecutive diff-less answers
         self._rb_seen_raw: dict[str, bytes] = {}
         self._map_fresh: dict[str, bool] = {}
@@ -2069,6 +2089,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
 
         if estimates:
             _prune(self._estimates)
+            _prune(self.__dict__.setdefault("_est_stats", {}))
             self._est_legacy = {x for x in self._est_legacy if x[2] in (self._estimates.get(x[0]) or {}).get(x[1], {})}
             self._delay_save(self._est_store, self._est_payload, 2)
         if baselines:
@@ -2631,6 +2652,20 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     row["start_at"] = it.get("accepted_at") or it.get("sent_at")
                 if it.get("reason"):
                     row["reason"] = it["reason"]
+                if it.get("type"):
+                    # docs/54 B6: a wait or a zone.
+                    row["type"] = it["type"]
+                    for k in ("zones", "wait_min", "until", "wait_until", "ended_by"):
+                        if it.get(k) is not None:
+                            row[k] = it[k]
+                if it.get("overrun_at") and state == "active":
+                    # docs/54 B2: the room runs clearly longer than learned.
+                    start = dt_util.parse_datetime(str(it.get("accepted_at") or ""))
+                    row["overrun"] = True
+                    if start is not None and it.get("overrun_est"):
+                        row["overrun_min"] = round(
+                            (now - start).total_seconds() / 60.0 - float(it["overrun_est"]), 1
+                        )
                 if it.get("kind") == "wet" and state == "queued":
                     row["waits_for"] = sorted(
                         {v for room in it.get("rooms") or [] for v in dry_open.get(room, ())} - {entity, None}
@@ -2669,6 +2704,31 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     for s in stops.get(duid) or []
                 ],
             }
+        # docs/54 B3: the uncertainty of what is left, for the robot that ends
+        # last — each open item's remaining minutes × its relative error.
+        from .planner import ERR_NO_ESTIMATE, worst_confidence
+
+        band_sq: dict[str, float] = {}
+        levels: list[str] = []
+        for duid, q in queues.items():
+            dd = getattr(data.get(duid), "data", None) or {}
+            for it in q.get("items") or []:
+                state = it.get("state")
+                if state not in ("queued", "sent", "active") or it.get("type") == "wait":
+                    continue
+                left_min = float(it.get("est_min") or 0.0)
+                if state == "active":
+                    left_min *= max(0.0, 1.0 - self._item_pct(dd, it) / 100.0)
+                err = it.get("est_err")
+                err = float(err) if isinstance(err, (int, float)) else ERR_NO_ESTIMATE
+                band_sq[duid] = band_sq.get(duid, 0.0) + (left_min * err) ** 2
+                if it.get("confidence"):
+                    levels.append(it["confidence"])
+        ends = {d: max((f for i, (_, f) in times.items() if i in {x["id"] for x in q.get("items") or []}), default=0.0)
+                for d, q in queues.items()}
+        last = max(ends, key=lambda d: ends[d], default=None)
+        finish_band = round(band_sq.get(last, 0.0) ** 0.5) if last else 0
+
         rooms = {r["room"] for r in out_rows}
         rooms_done = {
             rm for rm in rooms if all(r["state"] == "done" for r in out_rows if r["room"] == rm)
@@ -2681,6 +2741,15 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             "started_at": started.isoformat(timespec="seconds") if hasattr(started, "isoformat") else started,
             "finish_at": at(left),
             "eta_min_left": round(left, 1),
+            "finish_band_min": finish_band,
+            "confidence": worst_confidence(levels),
+            # docs/54 B6: a wait on an entity alone has no minutes — the finish
+            # time above is the earliest one.
+            "open_wait": any(
+                it.get("type") == "wait" and not it.get("wait_min")
+                and it.get("state") in ("queued", "active")
+                for q in queues.values() for it in q.get("items") or []
+            ),
             "rooms_total": len(rooms),
             "rooms_done": len(rooms_done),
             "passes_total": len(out_rows),
@@ -2795,6 +2864,157 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             })
         return out
 
+    # -- room rules (docs/54 B1) ----------------------------------------------
+
+    def room_rules(self) -> dict[str, list[dict[str, Any]]]:
+        """`{room: [rule]}` — a copy."""
+        return {r: [dict(x) for x in rules] for r, rules in self.__dict__.get("_room_rules", {}).items()}
+
+    def _state_of(self, entity_id: str) -> Any:
+        st = self.hass.states.get(entity_id)
+        return None if st is None else st.state
+
+    def rules_blocking(self, rooms: list[str]) -> list[dict[str, Any]]:
+        """Rooms an active rule keeps out of a job now (docs/54 B1)."""
+        return rulesmod.blocking(self.__dict__.get("_room_rules", {}), rooms, self._state_of)
+
+    def set_room_rule(self, room: str, entity_id: str, state: Any, action: str = "skip", resume: bool = True) -> None:
+        rule = rulesmod.make_rule(entity_id, state, action, resume)
+        table = self.__dict__.setdefault("_room_rules", {})
+        rules = list(table.get(room, []))
+        rulesmod.put(rules, rule)
+        table[str(room)] = rules
+        self._save_room_rules()
+
+    def remove_room_rule(self, room: str, entity_id: str | None = None) -> int:
+        table = self.__dict__.setdefault("_room_rules", {})
+        rules = table.get(room, [])
+        rest = [r for r in rules if entity_id is not None and r["entity_id"] != entity_id]
+        removed = len(rules) - len(rest)
+        if rest:
+            table[room] = rest
+        else:
+            table.pop(room, None)
+        if removed:
+            self._save_room_rules()
+        return removed
+
+    def _save_room_rules(self) -> None:
+        store = self.__dict__.get("_rules_store")
+        if store is not None:
+            self._delay_save(store, lambda: self._room_rules, 1)
+        self._watch_rule_entities()
+        self._publish_room_rules()
+
+    def _published_room_rules(self) -> dict[str, list[dict[str, Any]]]:
+        return {
+            room: [{**r, "active": rulesmod.is_active(r, self._state_of)} for r in rules]
+            for room, rules in self.__dict__.get("_room_rules", {}).items()
+        }
+
+    def _publish_room_rules(self) -> None:
+        published = self._published_room_rules()
+        for device in (self.data or {}).values():
+            device.data["room_rules"] = published
+        self.async_update_listeners()
+
+    def _watch_rule_entities(self) -> None:
+        """Republish `room_rules` the moment a rule's entity changes (the card
+        shows which rule holds a room now)."""
+        ents = frozenset(r["entity_id"] for rules in self.__dict__.get("_room_rules", {}).values() for r in rules)
+        if ents == self.__dict__.get("_rule_ents"):
+            return
+        unsub = self.__dict__.get("_rule_unsub")
+        if unsub is not None:
+            unsub()
+        self._rule_unsub = None
+        self._rule_ents = ents
+        if ents and getattr(self, "hass", None) is not None:
+            from homeassistant.helpers.event import async_track_state_change_event
+
+            @callback
+            def _changed(_event: Any) -> None:
+                self._publish_room_rules()
+
+            self._rule_unsub = async_track_state_change_event(self.hass, list(ents), _changed)
+
+    # -- saved zones (docs/54 B5) ---------------------------------------------
+
+    def saved_zones(self, duid: str) -> list[dict[str, Any]]:
+        """This vacuum's saved zones, robot mm, in the order they were made."""
+        return [dict(z) for z in self.__dict__.get("_saved_zones", {}).get(duid, [])]
+
+    def set_saved_zone(
+        self, duid: str, name: str, x1: float, y1: float, x2: float, y2: float,
+        repeat: int = 1, from_name: str | None = None,
+    ) -> None:
+        """Add, replace or move (`from_name`) a zone. Raises ValueError."""
+        zone = zonesmod.make_zone(name, x1, y1, x2, y2, repeat)
+        table = self.__dict__.setdefault("_saved_zones", {})
+        zones = list(table.get(duid, []))
+        zonesmod.put(zones, zone, from_name)
+        table[duid] = zones
+        self._save_saved_zones()
+
+    def rename_saved_zone(self, duid: str, old: str, new: str, repeat: int | None = None) -> None:
+        zones = self.__dict__.setdefault("_saved_zones", {}).get(duid, [])
+        zonesmod.rename(zones, old, new)
+        if repeat is not None:
+            zone = next(z for z in zones if z["name"] == str(new).strip())
+            if not 1 <= int(repeat) <= 3:
+                raise ValueError("repeat must be 1-3")
+            zone["repeat"] = int(repeat)
+        self._save_saved_zones()
+
+    def remove_saved_zone(self, duid: str, name: str | None = None) -> list[str]:
+        """Remove one zone, or all of the vacuum's (name None); the names removed."""
+        table = self.__dict__.setdefault("_saved_zones", {})
+        zones = table.get(duid, [])
+        removed = [z["name"] for z in zones if name is None or z["name"] == name]
+        rest = [z for z in zones if name is not None and z["name"] != name]
+        if rest:
+            table[duid] = rest
+        else:
+            table.pop(duid, None)
+        if removed:
+            self._save_saved_zones()
+        return removed
+
+    def _save_saved_zones(self) -> None:
+        store = self.__dict__.get("_zone_store")
+        if store is not None:
+            self._delay_save(store, lambda: self._saved_zones, 1)
+        for device in (self.data or {}).values():
+            aff = _solve_affine(device.data.get("calibration_points"))
+            device.data["saved_zones"] = self._published_saved_zones(device, aff)
+        self.async_update_listeners()
+
+    def _published_saved_zones(
+        self, device: AnyVacDevice, aff: tuple[float, ...] | None
+    ) -> list[dict[str, Any]]:
+        """`saved_zones` attribute: robot mm plus the rectangle in image px
+        (v2) and home-frame px (v3), and the room its centre lies in."""
+        out: list[dict[str, Any]] = []
+        for z in self.__dict__.get("_saved_zones", {}).get(device.duid, []):
+            corners = [(z["x1"], z["y1"]), (z["x2"], z["y1"]), (z["x2"], z["y2"]), (z["x1"], z["y2"])]
+            px = None
+            if aff is not None:
+                pts = [_px_point({"x": x, "y": y}, aff) for x, y in corners]
+                xs, ys = [p["x"] for p in pts if p], [p["y"] for p in pts if p]
+                px = [round(min(xs), 1), round(min(ys), 1), round(max(xs), 1), round(max(ys), 1)] if xs else None
+            home = [self.mm_to_home_px(device.duid, x, y) for x, y in corners]
+            home_px = None
+            if all(home):
+                hx, hy = [h[0] for h in home], [h[1] for h in home]
+                home_px = [round(min(hx), 1), round(min(hy), 1), round(max(hx), 1), round(max(hy), 1)]
+            out.append({
+                **z,
+                "px": px,
+                "home_px": home_px,
+                "room": _room_at(device.data.get("rooms") or [], (z["x1"] + z["x2"]) / 2, (z["y1"] + z["y2"]) / 2),
+            })
+        return out
+
     def set_task_item(self, duid: str, rooms: set[str] | None, repeat: int | None = None) -> None:
         """The room(s) of the queue item a job just sent to this robot — the
         measurement targets of the task (docs/52 §9.3). None = not known.
@@ -2836,6 +3056,24 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         """Learned drain / charging speed of one robot, defaults filled in."""
         return batterymod.model_from(getattr(self, "_battery_learned", {}).get(duid))
 
+    def battery_discharged(self, duid: str) -> float | None:
+        """docs/54 B4: the robot's discharge counter in % (None = not measured)."""
+        learned = getattr(self, "_battery_learned", {}).get(duid)
+        if not learned or "counter" not in learned:
+            return None
+        return batterymod.discharged(learned)
+
+    def _count_battery(self, duid: str, level: float, at: Any) -> None:
+        """Feed the discharge counter (docs/54 B4)."""
+        learned = getattr(self, "_battery_learned", None)
+        if learned is None:
+            return
+        rec = learned.setdefault(duid, {})
+        before = (rec.get("counter") or {}).get("last")
+        batterymod.note_level(rec, level, at)
+        if before != float(level):
+            self._delay_save(self._battery_store, self._battery_payload, 30)
+
     def _note_battery(self, device: AnyVacDevice) -> None:
         """Measure drain while cleaning and charging speed while charging, in
         segments of one activity (docs/53 §5)."""
@@ -2846,6 +3084,10 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         if not isinstance(b, (int, float)):
             return
         now = dt_util.utcnow()
+        # The push is the counter's source; the snapshot only for a robot whose
+        # pushes do not reach us (a stale snapshot would count a step twice).
+        if device.duid not in (self.__dict__.get("_bat_push") or {}):
+            self._count_battery(device.duid, float(b), now)
         mode, setting = batterymod.activity(device.data, ACTIVE_CLEAN_STATES)
         seg = segs.get(device.duid)
         if (
@@ -2870,10 +3112,13 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             if gap or seg.mode != mode or seg.setting != setting:
                 segs.pop(device.duid, None)
                 res = batterymod.close(seg)
+                rec = self._battery_learned.setdefault(device.duid, {})
                 if res is not None:
-                    batterymod.learn(
-                        self._battery_learned.setdefault(device.duid, {}), res[0], res[1], seg.setting, now
-                    )
+                    batterymod.learn(rec, res[0], res[1], seg.setting, now)
+                    batterymod.update_baselines(rec)
+                deep = batterymod.deep_rate(seg)
+                if deep is not None:
+                    batterymod.learn_deep(rec, deep)
                 seg = None
                 self._delay_save(self._battery_store, self._battery_payload, 30)
         if mode is None:
@@ -2911,6 +3156,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         if last is None or last[1] != float(level):
             now = dt_util.utcnow()
             pushes[duid] = (now, float(level))
+            self._count_battery(duid, float(level), now)
             seg = self._bat_seg.get(duid)
             if seg is not None and last is not None:
                 seg.edge(now, float(level))
@@ -3112,13 +3358,52 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # One decimal: a per-pass value of a small room is 2–3 minutes.
         after = round(minutes, 1) if before is None else round(0.6 * before + 0.4 * minutes, 1)
         rec[kind] = after
+        self._learn_estimate_stats(duid, room, kind, before, minutes)
         self._delay_save(self._est_store, self._est_payload, 5)
         return before, after
 
+    def _learn_estimate_stats(
+        self, duid: str, room: str, kind: str, before: float | None, minutes: float
+    ) -> None:
+        """docs/54 B3: how well the estimate predicted this sample."""
+        table = self.__dict__.setdefault("_est_stats", {})
+        rec = table.setdefault(duid, {}).setdefault(room, {})
+        if before is None:
+            rec[kind] = {"n": 1}  # a fresh (or replaced pre-1.63.0) estimate
+            return
+        st = dict(rec.get(kind) or {"n": 1})
+        rel = abs(minutes - before) / max(before, 0.5)
+        err = st.get("err")
+        st["err"] = round(rel if not isinstance(err, (int, float)) else 0.6 * err + 0.4 * rel, 3)
+        st["n"] = int(st.get("n") or 1) + 1
+        rec[kind] = st
+
+    def estimate_stats(self, duid: str, room: str, kind: str) -> dict[str, float] | None:
+        """{n, err} of one learned estimate (docs/54 B3), or None."""
+        return ((self.__dict__.get("_est_stats") or {}).get(duid) or {}).get(room, {}).get(kind)
+
+    def estimate_confidence_table(self, duid: str) -> dict[str, dict[str, dict[str, Any]]]:
+        """`rooms_estimate_confidence`: {room: {key: {n, err, level}}}."""
+        from .planner import confidence_of
+
+        out: dict[str, dict[str, dict[str, Any]]] = {}
+        for room, kinds in (self._estimates.get(duid) or {}).items():
+            for key in kinds:
+                st = self.estimate_stats(duid, room, key) or {}
+                level, err = confidence_of(st, True)
+                out.setdefault(room, {})[key] = {"n": int(st.get("n") or 0), "err": round(err, 3), "level": level}
+        return out
+
     def _est_payload(self) -> dict[str, Any]:
-        """What the estimate store keeps: per-pass values (format 2) and which
-        of them are still whole cleans from before 1.63.0."""
-        return {"__format": 2, "__legacy": sorted(list(x) for x in getattr(self, "_est_legacy", set())), **self._estimates}
+        """What the estimate store keeps: per-pass values (format 2), which
+        of them are still whole cleans from before 1.63.0, and (docs/54 B3)
+        their statistics."""
+        return {
+            "__format": 2,
+            "__legacy": sorted(list(x) for x in getattr(self, "_est_legacy", set())),
+            "__stats": self.__dict__.get("_est_stats") or {},
+            **self._estimates,
+        }
 
     def convert_whole_cleans(self, passes: int, duid: str | None = None) -> int:
         """Turn the estimates learned before 1.63.0 (one value for all passes)
@@ -3995,6 +4280,10 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
 
     async def _async_setup(self) -> None:
         """Load persisted per-room clean history before the first refresh."""
+        lu_store = getattr(self, "_live_unsupported_store", None)
+        lu = await lu_store.async_load() if lu_store else None
+        if isinstance(lu, dict):
+            self._load_live_unsupported(lu)
         stored = await self._store.async_load()
         if isinstance(stored, dict):
             self._history = {k: dict(v) for k, v in stored.items() if isinstance(v, dict)}
@@ -4009,6 +4298,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                 str(d): dict(v) for d, v in bat.items() if isinstance(v, dict) and d != "__open"
             }
             if any([batterymod.reclassify(v) for v in self._battery_learned.values()]):
+                self._delay_save(self._battery_store, self._battery_payload, 5)
+            # docs/54 B4: the samples kept since 1.65.0 give the starting state.
+            if any([batterymod.update_baselines(v) for v in self._battery_learned.values()]):
                 self._delay_save(self._battery_store, self._battery_payload, 5)
             for d, raw in open_segs.items():
                 seg = batterymod.seg_from_dict(raw)
@@ -4044,6 +4336,11 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             }
         sp_store = getattr(self, "_sp_store", None)  # absent in __new__-built test doubles
         self._service_points = _parse_service_points(await sp_store.async_load() if sp_store else None)
+        zone_store = getattr(self, "_zone_store", None)
+        self._saved_zones = zonesmod.parse(await zone_store.async_load() if zone_store else None)
+        rules_store = getattr(self, "_rules_store", None)
+        self._room_rules = rulesmod.parse(await rules_store.async_load() if rules_store else None)
+        self._watch_rule_entities()
         pins = await self._pins_store.async_load()
         if isinstance(pins, dict):
             # Per-kind format (2026-07-25+): {room: {"dry"/"wet": vacuum}}. A
@@ -4236,6 +4533,15 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                             if not per_pass or (duid, room, k) in legacy_saved:
                                 self._est_legacy.add((duid, room, k))
             self._estimates = loaded
+            stats = est.get("__stats")
+            if isinstance(stats, dict):
+                self._est_stats = {
+                    str(d): {
+                        str(rm): {str(k): dict(v) for k, v in kinds.items() if isinstance(v, dict)}
+                        for rm, kinds in rooms.items() if isinstance(kinds, dict)
+                    }
+                    for d, rooms in stats.items() if isinstance(rooms, dict)
+                }
         paths = await self._paths_store.async_load()
         if isinstance(paths, dict):
             for raw_duid, rec in paths.items():
@@ -4786,6 +5092,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                         "drain": lb.get("drain") or {}, "charge": lb.get("charge") or {},
                         "samples": len(lb.get("samples") or []),
                     }
+                    device.data["battery_health"] = batterymod.health(lb)
                     self._maybe_update_transit(device)
                     device.data["travel_min"] = self.transit_minutes(device.duid) or None
                     self._maybe_harvest_pending(device)
@@ -4807,6 +5114,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     device.data["rooms_estimate"] = {
                         r: dict(c) for r, c in (self._estimates.get(device.duid) or {}).items()
                     }
+                    device.data["rooms_estimate_confidence"] = self.estimate_confidence_table(device.duid)
                     device.data["rooms_progress"] = progress
                     device.data["rooms_coverage"] = {k: dict(v) for k, v in self._room_coverage.items()}
                     self._reach_publish(device)
@@ -4897,6 +5205,8 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                         self._home_frames, self._robot_frame, self._home_frame_room_masks,
                     )
                     device.data["service_points"] = self._published_service_points(device, aff)
+                    device.data["saved_zones"] = self._published_saved_zones(device, aff)
+                    device.data["room_rules"] = self._published_room_rules()
                     # Legacy mm-space attributes (1.1.0). The card has not read
                     # any of these since Fáze 3 of the canon (docs/14) moved it
                     # onto the px contract — verified by scanning every attribute
@@ -5202,12 +5512,39 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             self._live_backoff[duid] = time.monotonic() + LIVE_DIFF_BACKOFF_S
             _LOGGER.debug("AnyVac: live diff for %s paused for %ss", duid, LIVE_DIFF_BACKOFF_S)
 
+    def _load_live_unsupported(self, raw: dict[str, Any]) -> None:
+        """1.70.1: restore the robots known to give no diff, except entries
+        older than LIVE_UNSUPPORTED_RECHECK_DAYS (those are probed again)."""
+        cutoff = dt_util.utcnow() - timedelta(days=LIVE_UNSUPPORTED_RECHECK_DAYS)
+        for duid, rec in raw.items():
+            if not isinstance(rec, dict):
+                continue
+            at = dt_util.parse_datetime(str(rec.get("at") or ""))
+            if at is None or at < cutoff:
+                continue
+            reason = str(rec.get("reason") or "")
+            self._live_unsupported.add(str(duid))
+            self._live_unsupported_meta[str(duid)] = {"reason": reason, "at": at.isoformat()}
+            st = getattr(self, "_live_stats", {}).setdefault(str(duid), {
+                "with_points": 0, "empty": 0, "no_diff": 0, "no_answer": 0, "failed": 0,
+                "since_snapshot": {"with_points": 0, "empty": 0, "no_diff": 0, "no_answer": 0, "failed": 0},
+            })
+            st["unsupported"] = reason
+            st["unsupported_since"] = at.isoformat(timespec="seconds")
+
     def _mark_live_unsupported(self, duid: str, reason: str) -> None:
-        """Stop the live poller for one robot until HA restarts (docs/48 §4.2).
+        """Stop the live poller for one robot (docs/48 §4.2) — remembered
+        across restarts for LIVE_UNSUPPORTED_RECHECK_DAYS (1.70.1).
 
         `reason`: "method" = the firmware rejects get_dynamic_map_diff (S6),
         "no_diff" = it answers but never with a diff (S7 MaxV)."""
         self._live_unsupported.add(duid)
+        meta = getattr(self, "_live_unsupported_meta", None)
+        store = getattr(self, "_live_unsupported_store", None)
+        if meta is not None:
+            meta[duid] = {"reason": reason, "at": dt_util.utcnow().isoformat()}
+            if store is not None:
+                self._delay_save(store, lambda: dict(meta), 1)
         st = getattr(self, "_live_stats", {}).get(duid)
         if st is not None:
             st["unsupported"] = reason
@@ -5342,6 +5679,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         for unsub in self._ct_trace_unsub:
             unsub()
         self._ct_trace_unsub = []
+        if self.__dict__.get("_rule_unsub") is not None:
+            self._rule_unsub()
+            self._rule_unsub = None
         await super().async_shutdown()
         await self._flush_stores()
 

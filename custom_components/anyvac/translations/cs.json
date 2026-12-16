@@ -67,6 +67,10 @@
         "preset": {
           "name": "Preset",
           "description": "Preset nastavení podle jména nebo id — pro každý vysavač, který ho má — nebo objekt {vysavač: preset}. Bez něj každý vysavač použije svůj vybraný preset (anyvac.select_preset); settings vyhrává."
+        },
+        "ignore_rules": {
+          "name": "Ignorovat pravidla místností",
+          "description": "Naplánuje místnosti, i když je teď drží pravidlo místnosti (docs/54 B1)."
         }
       }
     },
@@ -101,6 +105,10 @@
         "preset": {
           "name": "Preset",
           "description": "Preset nastavení podle jména nebo id — pro každý vysavač, který ho má — nebo objekt {vysavač: preset}. Bez něj každý vysavač použije svůj vybraný preset (anyvac.select_preset); settings vyhrává."
+        },
+        "ignore_rules": {
+          "name": "Ignorovat pravidla místností",
+          "description": "Naplánuje místnosti, i když je teď drží pravidlo místnosti (docs/54 B1)."
         }
       }
     },
@@ -231,6 +239,26 @@
         "preset": {
           "name": "Preset",
           "description": "Preset přidaných místností, jako u anyvac.clean."
+        },
+        "wait": {
+          "name": "Přidat čekání",
+          "description": "Čekání ve frontě vysavače: {vacuum, minutes?, entity_id?, state?, index?} – skončí po minutách (1–240) nebo když entita dosáhne stavu, co nastane dřív. Robot čeká v doku."
+        },
+        "zones": {
+          "name": "Přidat uložené zóny",
+          "description": "Uložené zóny vysavače jako jedna položka fronty: {vacuum, names, kind?, index?} (kind dry/wet, výchozí dry). Bez běžícího jobu ho založí."
+        },
+        "end_wait": {
+          "name": "Ukončit čekání",
+          "description": "Id položek čekání, které mají skončit hned (čekající se zahodí)."
+        },
+        "remove_items": {
+          "name": "Odebrat položky",
+          "description": "Id položek fronty k odebrání (neodeslaná položka libovolného typu nebo běžící čekání)."
+        },
+        "ignore_rules": {
+          "name": "Ignorovat pravidla místností",
+          "description": "Naplánuje místnosti, i když je teď drží pravidlo místnosti (docs/54 B1)."
         }
       }
     },
@@ -541,6 +569,148 @@
         "preset": {
           "name": "Preset",
           "description": "Id nebo název presetu."
+        }
+      }
+    },
+    "set_saved_zone": {
+      "name": "Uložit zónu",
+      "description": "Uloží pojmenovanou zónu vysavače (v mm robota). Rohy jako u zone_clean – procenta mapy robota, nebo frame „home“ s px home framu. S from_name bez rohů zónu přejmenuje, s rohy přesune. Max. 12 zón na vysavač.",
+      "fields": {
+        "entity_id": {
+          "name": "Vysavač",
+          "description": "Entita vysavače."
+        },
+        "duid": {
+          "name": "Vysavač (duid)",
+          "description": "Alternativa k entitě – duid vysavače."
+        },
+        "name": {
+          "name": "Název",
+          "description": "Název zóny, jedinečný pro vysavač (max. 40 znaků)."
+        },
+        "from_name": {
+          "name": "Současný název",
+          "description": "Zóna k přejmenování (bez rohů) nebo přesunutí (s rohy)."
+        },
+        "repeat": {
+          "name": "Průjezdy",
+          "description": "Počet průjezdů při úklidu zóny (1–3). Přesun ponechá dosavadní."
+        },
+        "frame": {
+          "name": "Souřadnice",
+          "description": "„robot“ (procenta mapy robota, výchozí) nebo „home“ (px home framu)."
+        },
+        "x1_pct": {
+          "name": "x1_pct",
+          "description": "První roh, procenta šířky mapy."
+        },
+        "y1_pct": {
+          "name": "y1_pct",
+          "description": "První roh, procenta výšky mapy."
+        },
+        "x2_pct": {
+          "name": "x2_pct",
+          "description": "Druhý roh, procenta šířky mapy."
+        },
+        "y2_pct": {
+          "name": "y2_pct",
+          "description": "Druhý roh, procenta výšky mapy."
+        },
+        "x1_home_px": {
+          "name": "x1_home_px",
+          "description": "Px home framu (s frame „home“)."
+        },
+        "y1_home_px": {
+          "name": "y1_home_px",
+          "description": "Px home framu (s frame „home“)."
+        },
+        "x2_home_px": {
+          "name": "x2_home_px",
+          "description": "Px home framu (s frame „home“)."
+        },
+        "y2_home_px": {
+          "name": "y2_home_px",
+          "description": "Px home framu (s frame „home“)."
+        }
+      }
+    },
+    "clean_saved_zones": {
+      "name": "Uklidit uložené zóny",
+      "description": "Uklidí jednu nebo víc uložených zón vysavače (max. 5) jedním příkazem. Odmítne, dokud má vysavač místnosti v běžícím jobu.",
+      "fields": {
+        "entity_id": {
+          "name": "Vysavač",
+          "description": "Entita vysavače."
+        },
+        "duid": {
+          "name": "Vysavač (duid)",
+          "description": "Alternativa k entitě – duid vysavače."
+        },
+        "names": {
+          "name": "Zóny",
+          "description": "Názvy uložených zón (jeden nebo seznam)."
+        },
+        "repeat": {
+          "name": "Průjezdy",
+          "description": "Přepíše uložený počet průjezdů (1–3)."
+        }
+      }
+    },
+    "remove_saved_zone": {
+      "name": "Smazat uloženou zónu",
+      "description": "Smaže uloženou zónu vysavače, bez názvu všechny jeho zóny.",
+      "fields": {
+        "entity_id": {
+          "name": "Vysavač",
+          "description": "Entita vysavače."
+        },
+        "duid": {
+          "name": "Vysavač (duid)",
+          "description": "Alternativa k entitě – duid vysavače."
+        },
+        "name": {
+          "name": "Název",
+          "description": "Název zóny."
+        }
+      }
+    },
+    "set_room_rule": {
+      "name": "Nastavit pravidlo místnosti",
+      "description": "Přeskočí místnost, dokud je entita v daném stavu (např. zavřené dveře ložnice). Platí pro všechny vysavače. Akce „skip“ podrží čekající průchody místnosti, „stop“ opustí i rozpracovaný; s resume se vrátí, když pravidlo za běhu jobu přestane platit. Stejná entita v místnosti pravidlo přepíše; max. 4 na místnost.",
+      "fields": {
+        "room": {
+          "name": "Místnost",
+          "description": "Název místnosti jako v appce Roborock."
+        },
+        "entity_id": {
+          "name": "Entita",
+          "description": "Entita, kterou pravidlo sleduje."
+        },
+        "state": {
+          "name": "Stav",
+          "description": "Stav, který místnost drží (např. „off“, „on“, „home“)."
+        },
+        "action": {
+          "name": "Akce",
+          "description": "„skip“ (výchozí) nebo „stop“ (opustí i rozpracovanou místnost)."
+        },
+        "resume": {
+          "name": "Návrat",
+          "description": "Vrátí podržené průchody do fronty, když pravidlo za běhu jobu přestane platit (výchozí zapnuto)."
+        }
+      }
+    },
+    "remove_room_rule": {
+      "name": "Smazat pravidlo místnosti",
+      "description": "Smaže pravidlo místnosti na entitě, bez entity všechna pravidla místnosti.",
+      "fields": {
+        "room": {
+          "name": "Místnost",
+          "description": "Název místnosti."
+        },
+        "entity_id": {
+          "name": "Entita",
+          "description": "Entita pravidla; bez ní všechna pravidla místnosti."
         }
       }
     }

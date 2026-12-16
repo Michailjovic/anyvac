@@ -44,6 +44,11 @@ LIVE_DIFF_BACKOFF_S = 60.0
 # docs/48 §4.2: diff-less answers in a row (while cleaning) before the live
 # poller gives up on a robot — 20 × 3 s = one minute of cleaning.
 LIVE_DIFF_NODIFF_LIMIT = 20
+# 1.70.1: "this robot gives no diff" is remembered across restarts (S7 MaxV
+# otherwise spends the first minute of every clean on 20 empty answers before
+# the cloud live map takes over). Re-checked after this many days, so a
+# firmware update that adds the diff is noticed.
+LIVE_UNSUPPORTED_RECHECK_DAYS = 30
 # docs/54 (1.70.0): live position from the full map over the cloud, for robots
 # without a usable local diff — only while the AnyVac card is open (the card
 # calls `anyvac.live_view`) and the robot cleans.
@@ -85,4 +90,7 @@ STORE_KEYS: tuple[str, ...] = (
     "wash",
     "vacuum_roles",
     "presets",
+    "live_unsupported",
+    "saved_zones",
+    "room_rules",
 )

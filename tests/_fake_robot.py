@@ -108,6 +108,12 @@ class FakeServices:
             if service == "send_command" and data.get("command") == "app_segment_clean":
                 p = data["params"][0]
                 robot.command(p["segments"], p.get("repeat", 1))
+            elif service == "send_command" and data.get("command") == "app_zoned_clean":
+                if not robot.busy:
+                    robot.taken.append(["zone"])
+                    robot.data.update(in_cleaning=True, status_state="zoned_cleaning", target_segments=[])
+                else:
+                    robot.ignored += 1
             elif service == "send_command" and data.get("command") == "app_start_wash":
                 robot.data["status_state"] = "washing_the_mop"
             elif service == "pause":

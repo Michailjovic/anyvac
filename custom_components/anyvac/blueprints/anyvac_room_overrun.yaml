@@ -1,0 +1,57 @@
+blueprint:
+  name: AnyVac — Room running long
+  description: >
+    Notify when a vacuum in an AnyVac job takes clearly longer in a room than it
+    learned (1.5 x the usual time, at least 3 minutes more) — often a cable, a
+    sock or a closed door. Fires once per room on the anyvac_room_overrun event.
+    You can use {{ vacuum }}, {{ room }}, {{ kind }}, {{ est_min }} and
+    {{ elapsed_min }} in the message.
+  domain: automation
+  input:
+    notify_service:
+      name: Notify service
+      description: e.g. notify.mobile_app_phone or persistent_notification.create
+      default: persistent_notification.create
+      selector:
+        text:
+    vacuum_filter:
+      name: Only this vacuum (optional)
+      description: Leave empty for all vacuums. Otherwise the vacuum name, entity id or duid.
+      default: ""
+      selector:
+        text:
+    title:
+      name: Title
+      default: Vacuum running long
+      selector:
+        text:
+    message:
+      name: Message
+      description: "Available: {{ vacuum }}, {{ room }}, {{ kind }}, {{ est_min }}, {{ elapsed_min }}."
+      default: "{{ vacuum }} has been in {{ room }} for {{ elapsed_min | round(0) | int }} min (usually ~{{ est_min | round(0) | int }} min)."
+      selector:
+        text:
+          multiline: true
+mode: parallel
+variables:
+  vacuum_filter: !input vacuum_filter
+trigger:
+  - platform: event
+    event_type: anyvac_room_overrun
+condition:
+  - condition: template
+    value_template: >
+      {{ vacuum_filter == '' or trigger.event.data.vacuum == vacuum_filter
+         or trigger.event.data.entity_id == vacuum_filter
+         or trigger.event.data.duid == vacuum_filter }}
+action:
+  - variables:
+      vacuum: "{{ trigger.event.data.vacuum }}"
+      room: "{{ trigger.event.data.room }}"
+      kind: "{{ trigger.event.data.kind }}"
+      est_min: "{{ trigger.event.data.est_min }}"
+      elapsed_min: "{{ trigger.event.data.elapsed_min }}"
+  - service: !input notify_service
+    data:
+      title: !input title
+      message: !input message

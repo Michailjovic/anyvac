@@ -215,3 +215,130 @@ def learn(learned: dict[str, Any], key: str, rate: float, setting: str | None, a
     samples = learned.setdefault("samples", [])
     samples.append({"at": at.isoformat(timespec="seconds"), "kind": key, "setting": setting, "rate": rate})
     del samples[:-SAMPLES_MAX]
+
+
+# -- battery health (docs/54 B4) -----------------------------------------------------
+
+# A level step larger than this between two readings is a gap (Home Assistant
+# was down, the robot was off line): it is not counted as discharge.
+COUNTER_MAX_STEP = 10.0
+# docs/54 B4: charging "deep" = a segment that started below this, measured up
+# to DEEP_TOP — the range where a worn battery shows first.
+DEEP_BELOW = 29.0
+DEEP_TOP = 30.0
+BASELINE_N = 5
+RECENT_N = 5
+HEALTH_OK = 85.0
+HEALTH_WORN = 70.0
+
+
+def note_level(learned: dict[str, Any], level: float, at: datetime) -> float:
+    """Count a battery reading into the discharge counter; returns the % added.
+    Only drops count — charging adds nothing — and a jump of more than
+    `COUNTER_MAX_STEP` is a gap, not a discharge."""
+    c = learned.setdefault("counter", {"discharged": 0.0, "since": at.isoformat(timespec="seconds"), "last": None})
+    last = c.get("last")
+    c["last"] = float(level)
+    if not isinstance(last, (int, float)):
+        return 0.0
+    drop = float(last) - float(level)
+    if 0 < drop <= COUNTER_MAX_STEP:
+        c["discharged"] = round(float(c.get("discharged") or 0.0) + drop, 1)
+        return drop
+    return 0.0
+
+
+def discharged(learned: dict[str, Any] | None) -> float:
+    return float(((learned or {}).get("counter") or {}).get("discharged") or 0.0)
+
+
+def deep_rate(seg: Segment) -> float | None:
+    """%/min of a charging segment's part below `DEEP_TOP`, when it started
+    below `DEEP_BELOW` (edges as in `close`), else None."""
+    if not seg.mode.startswith("charge") or seg.b0 >= DEEP_BELOW:
+        return None
+    edges = [(t, b) for t, b in seg.edges if b <= DEEP_TOP]
+    if len(edges) < 2:
+        return None
+    (ta, ba), (tb, bb) = edges[0], edges[-1]
+    minutes = (tb - ta).total_seconds() / 60
+    if minutes < MIN_SEGMENT_MIN or bb - ba < MIN_SEGMENT_PCT:
+        return None
+    rate = (bb - ba) / minutes
+    return round(rate, 3) if 0.02 <= rate <= 5 else None
+
+
+def learn_deep(learned: dict[str, Any], rate: float) -> None:
+    table = learned.setdefault("charge", {})
+    old = table.get("deep")
+    table["deep"] = round(rate if old is None else 0.7 * old + 0.3 * rate, 3)
+
+
+def _sample_key(s: dict[str, Any]) -> str | None:
+    kind = s.get("kind")
+    if kind not in ("dry", "wet"):
+        return None
+    return f"{kind}@{s['setting']}" if s.get("setting") else kind
+
+
+def update_baselines(learned: dict[str, Any]) -> bool:
+    """Fix the starting drain of every key once it has `BASELINE_N` samples
+    (mean of its oldest ones); True when one was added."""
+    base = learned.setdefault("baseline", {})
+    by_key: dict[str, list[dict[str, Any]]] = {}
+    for s in learned.get("samples") or []:
+        k = _sample_key(s)
+        if k is not None and isinstance(s.get("rate"), (int, float)):
+            by_key.setdefault(k, []).append(s)
+    added = False
+    for k, rows in by_key.items():
+        if k in base or len(rows) < BASELINE_N:
+            continue
+        first = rows[:BASELINE_N]
+        base[k] = {
+            "rate": round(sum(float(r["rate"]) for r in first) / BASELINE_N, 3),
+            "at": first[-1].get("at"),
+        }
+        added = True
+    return added
+
+
+def health(learned: dict[str, Any] | None) -> dict[str, Any]:
+    """`battery_health` of one robot (docs/54 B4)."""
+    learned = learned or {}
+    counter = learned.get("counter") or {}
+    base = learned.get("baseline") or {}
+    keys: dict[str, dict[str, Any]] = {}
+    weighted = 0.0
+    weight = 0
+    for k, b in base.items():
+        at = b.get("at")
+        after = [
+            float(s["rate"]) for s in learned.get("samples") or []
+            if _sample_key(s) == k and isinstance(s.get("rate"), (int, float)) and (at is None or str(s.get("at")) > str(at))
+        ]
+        row: dict[str, Any] = {"baseline": b.get("rate"), "recent": None, "pct": None}
+        if len(after) >= RECENT_N and b.get("rate"):
+            recent = sum(after[-RECENT_N:]) / RECENT_N
+            pct = round(min(120.0, 100.0 * float(b["rate"]) / recent), 1)
+            row.update(recent=round(recent, 3), pct=pct)
+            weighted += pct * len(after)
+            weight += len(after)
+        keys[k] = row
+    pct = round(weighted / weight) if weight else None
+    state = (
+        "learning" if pct is None
+        else "ok" if pct >= HEALTH_OK
+        else "worn" if pct >= HEALTH_WORN
+        else "replace"
+    )
+    d = float(counter.get("discharged") or 0.0)
+    return {
+        "cycles": round(d / 100, 1),
+        "discharged": round(d),
+        "since": counter.get("since"),
+        "health_pct": pct,
+        "state": state,
+        "keys": keys,
+        "charge": {k: v for k, v in (learned.get("charge") or {}).items() if k in ("lo", "hi", "deep")},
+    }

@@ -303,3 +303,28 @@ async def test_live_view_service_resolves_entities(monkeypatch: pytest.MonkeyPat
     call.data = schema({})
     await handler(call)
     assert seen == [["d1", "d2"], None]
+
+
+# ------------------------------------------------- 1.70.1: remembered "no diff"
+
+
+def test_no_diff_is_remembered_and_expires(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import timedelta
+
+    from homeassistant.util import dt as dt_util
+
+    saved: list[Any] = []
+    c = _coord(_rb(None, None))
+    c._live_unsupported_meta = {}
+    c._live_unsupported_store = object()
+    c._delay_save = lambda store, fn, delay: saved.append(fn())  # type: ignore[method-assign]
+    c._mark_live_unsupported("d1", "no_diff")
+    assert saved and saved[-1]["d1"]["reason"] == "no_diff"
+
+    # A fresh start loads it: S7 goes to the cloud at once, not after a minute.
+    fresh = _coord(_rb(None, None))
+    fresh._live_unsupported_meta = {}
+    old = (dt_util.utcnow() - timedelta(days=40)).isoformat()
+    fresh._load_live_unsupported({**saved[-1], "d2": {"reason": "method", "at": old}, "d3": "junk"})
+    assert fresh._live_unsupported == {"d1"}  # d2 is old enough to be probed again
+    assert fresh.live_stats_for("d1")["unsupported"] == "no_diff"

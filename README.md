@@ -39,8 +39,10 @@ or mm math on the card side:
 | `path_wet_px` | mop trajectory, flat list of `{x, y}` pixels |
 | `rooms` | `[{segment_id, name, bbox_px:{x0,y0,x1,y1}, pos_x, pos_y, estimate_dry, estimate_wet, progress_pct}, …]` |
 | `rooms_estimate` | learned per-room clean-time estimates in minutes **per pass**: `{room: {dry, wet, "wet@<mop route>"}}` (docs/16, per pass and route since 1.63.0) |
+| `rooms_estimate_confidence` | how far each learned time can be trusted: `{room: {key: {n, err, level}}}` — samples, rolling relative error, `none`/`low`/`medium`/`high`. `anyvac.plan` answers with `eta_band_min` + `confidence`, `job_progress` carries `finish_band_min` + `confidence` (docs/54 B3) |
 | `travel_min` | travel time between rooms and the dock, `{from: {to: minutes}}` — the way along the floor of the map, measured transits on top (docs/53, 1.64.0) |
 | `battery_model` | learned battery drain (%/min per kind and fan speed) and charging speed (below / above 80 %), with the number of samples kept (docs/53 §5, 1.65.0) |
+| `battery_health` | `{cycles, since, discharged, health_pct, state, keys, charge}` — discharge counter (cycles = total % lost ÷ 100, counted from `since`, not from the factory), drain of the last cleans against the robot's first ones per key, `state` `learning`/`ok`/`worn`/`replace`, charging speed `lo`/`hi`/`deep` (below 29 %). `run_finished.battery_used` counts the discharge, so charging between rooms no longer hides it; `job_finished.battery_used` `{vacuum: %}` (docs/54 B4) |
 | `vacuum_error` | the robot's own error by name (`RoborockErrorCode`, e.g. `no_dustbin`), `null` without one (1.65.4) |
 | `wash_min` | learned length of a mop wash in minutes: `mid` = inside a task (drive to the dock + wash), `dock` = started in the dock (the pre-wash) (1.65.3) |
 | `mop_dirty` | has the mop mopped since the dock last washed it (`null` until seen); drives the pre-wash while a wet robot waits for its room (1.63.0) |
@@ -167,6 +169,8 @@ for "overdue" logic (`now() - states(sensor) > N days`).
 | `anyvac_clean_started` | `{ vacuum, duid, clean_type, clean_type_source }` — once per RUN |
 | `anyvac_clean_finished` | `{ vacuum, duid, clean_type, clean_type_source, kinds, rooms_kinds, rooms, duration_min }` — once per OUTING |
 | `anyvac_run_finished` | the same payload, plus `calibrated` (per room and kind: `before`/`after` estimate) — once per RUN, when the whole job is done and its calibration/coverage has been written |
+| `anyvac_room_overrun` | `{ job_id, vacuum, entity_id, duid, room, rooms, kind, est_min, elapsed_min, started_at }` — a room of an AnyVac job takes clearly longer than learned (max(1.5 × estimate, estimate + 3 min), only while the robot actually cleans, only with a learned estimate); once per room. Bundled blueprint "AnyVac — Room running long" (docs/54 B2) |
+| `anyvac_room_rule` | `{ job_id, room, entity_id, state, action, active, items }` — a room rule took hold of a room of the running job (`active: true`, its items held) or let go of it (`active: false`, items back in the queue) (docs/54 B1) |
 | `anyvac_room_done` | `{ vacuum, duid, room, reason, kind, kinds }` — fired when a vacuum has truly left a room it was cleaning (`reason: "left"`, debounced over 2 polls) or on return-to-dock (`reason: "docked"`). The orchestrator's per-room "wet follows dry" signal. |
 
 **Run vs outing** (docs/36): a job dispatched progressively sends the robot out several times, with a
@@ -215,6 +219,11 @@ closing) — the AnyVac card sends an *intent*, not a pre-built plan:
 | `anyvac.set_service_point` | Save a named point for a vacuum (e.g. "Trash bin"): from a map click like `goto`, or `here: true` for where the robot stands now. The same name replaces the point; up to 8 per vacuum. `from_name` renames a point (without x/y) or moves it (with them). |
 | `anyvac.go_to_service_point` | Send the vacuum to its point (`name` needed only when it has several). Refused while the vacuum still has rooms in a running job. Send it home afterwards with `vacuum.return_to_base`. |
 | `anyvac.remove_service_point` | Delete one point by `name`, or all of the vacuum's points. |
+| `anyvac.set_saved_zone` | Save a named zone for a vacuum (kept in robot mm): corners like `zone_clean`, a `name` and `repeat` (1–3). The same name replaces it; up to 12 per vacuum. `from_name` renames a zone (without corners) or moves it (with them). The map sensor shows them as `saved_zones` (`[{name, x1, y1, x2, y2, repeat, room, px, home_px}]`) (docs/54 B5). |
+| `anyvac.clean_saved_zones` | Clean saved zones by `names` (one or up to 5) in one command; `repeat` overrides the saved passes. Refused while the vacuum still has rooms in a running job. |
+| `anyvac.remove_saved_zone` | Delete one zone by `name`, or all of the vacuum's zones. |
+| `anyvac.set_room_rule` | Skip a `room` while `entity_id` is in `state` — e.g. the bedroom door closed, someone in the living room. Holds for every vacuum and every clean (card, automation, voice): `anyvac.clean` / `plan` / `edit_job add` leave the room out (`plan.skipped` says why; `ignore_rules: true` overrides), and during a job the room's waiting passes are held when the rule takes hold. `action: stop` also leaves the room under way; `resume` (default on) puts them back when the rule lets go. Up to 4 per room; the map sensor shows them as `room_rules` with `active` (docs/54 B1). |
+| `anyvac.remove_room_rule` | Delete a room's rule on `entity_id`, or all of the room's rules. |
 | `anyvac.snapshot_map_as_floorplan` | Saves a map image entity's picture as the shared floorplan file. With `frame: "home"`, renders a composite of every vacuum registered into the shared home frame instead, straight from their aligned floor/wall masks — no single vacuum's `image_entity` involved. |
 | `anyvac.export_map_guide` | Draws room-boundary/dry/wet/reach tracing-aid layers for one vacuum's map. With `frame: "home"`, draws every vacuum's rooms and paths on one canvas, with each room's real traced outline (`outline_home_px`) instead of one vacuum's bounding box. |
 | `anyvac.snap_wall_corner` | Snaps a home-frame pixel point to the nearest wall corner detected from that frame's own wall mask — response-only, `{frame_id?, x_home_px, y_home_px}` in, `{frame_id, snapped, x_home_px, y_home_px, distance_px?}` back (`snapped: false` echoes the input unchanged when the frame has no wall data yet). Used by the card's editor while calibrating a foreign-origin floorplan against the home frame (docs/40 §5.B) to remove most click noise — not something you'd normally call directly. |
@@ -222,7 +231,7 @@ closing) — the AnyVac card sends an *intent*, not a pre-built plan:
 | `anyvac.list_assets` / `anyvac.upload_asset` | docs/51: list / upload the furniture images in `config/www/anyvac/furniture/` for the card's Furniture tab (administrators only; upload takes base64, at most 2 MB, `.webp`/`.png`/`.svg`/`.jpg`). |
 | `anyvac.floorplan_scale` | docs/51: mm per floorplan unit (floorplan width = 100) from a floorplan's `crop_box` or `home_anchors` + `aspect` — response-only, used for furniture sizes in centimetres. |
 | `anyvac.reset_reach` | docs/51: forget stored reach masks (`duid`, `room` optional). |
-| `anyvac.edit_job` | Change the running job: `add` / `remove` rooms, `move` a room within its vacuum's queue, `pin` a room's pass to another vacuum, `retry` a blocked room. A room a vacuum is cleaning is left right away (pause, then the next room or home); rooms not sent yet just change in the queue. |
+| `anyvac.edit_job` | Change the running job: `add` / `remove` rooms, `move` a room within its vacuum's queue, `pin` a room's pass to another vacuum, `retry` a blocked room. A room a vacuum is cleaning is left right away (pause, then the next room or home); rooms not sent yet just change in the queue. Besides rooms (docs/54 B6): `wait` `{vacuum, minutes?, entity_id?, state?, index?}` puts a wait into a vacuum's queue (it waits in the dock until the minutes, 1–240, are up or the entity reaches the state — e.g. vacuum before dinner, mop after it), `zones` `{vacuum, names, kind?, index?}` adds saved zones as one item (without a running job it starts one), `end_wait` / `remove_items` take item ids from `job_progress`. `job_progress.open_wait` marks a finish time that is only the earliest (a wait on an entity alone). |
 | `anyvac.cancel` | Stops the running job and (by default) returns started robots to base. |
 | `anyvac.live_view` | "Someone is looking at these vacuums" (`vacuums`, or none = all). The AnyVac card calls it every 60 s while visible; for 90 s afterwards a cleaning vacuum without the local live position gets its map from the cloud at the configured interval (docs/54). |
 | `anyvac.select_rooms` / `anyvac.pin_room` / `anyvac.set_layers` / `anyvac.reset_learning` | UI/learning state — room selection, per-room robot pinning, dry/wet layer visibility, and clearing bad learned estimates. |
@@ -231,7 +240,7 @@ closing) — the AnyVac card sends an *intent*, not a pre-built plan:
 Events: `anyvac_clean_finished` after every task (one room in a room-by-room job, with
 `rooms_result`), `anyvac_room_done` per room, `anyvac_run_finished` once per vacuum when its
 part of the job is done (once per clean started outside AnyVac), `anyvac_job_finished` when the
-whole job is done. A running job survives a Home Assistant restart. Jobs start through
+whole job is done, `anyvac_room_overrun` when a room runs clearly longer than learned. A running job survives a Home Assistant restart. Jobs start through
 `anyvac.clean` / `anyvac.edit_job` only (the old raw-task-list service `anyvac.run_job` was
 removed in 1.52.1).
 

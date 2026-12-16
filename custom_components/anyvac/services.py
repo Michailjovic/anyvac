@@ -85,6 +85,8 @@ from .const import DOMAIN
 from .jobrunner import JobRunner, _active_jobs as _runner_jobs
 from . import presets as presetsmod
 from . import roles as rolesmod
+from . import zones as zonesmod
+from .jobrunner import ZONE_MIN_PER_M2
 from .planner import CleanPlanner, duid_for_entity, vacuum_entity_for_duid
 
 _LOGGER = logging.getLogger(__name__)
@@ -122,6 +124,11 @@ SERVICE_UPLOAD_ASSET = "upload_asset"
 SERVICE_SET_SERVICE_POINT = "set_service_point"
 SERVICE_REMOVE_SERVICE_POINT = "remove_service_point"
 SERVICE_GO_TO_SERVICE_POINT = "go_to_service_point"
+SERVICE_SET_SAVED_ZONE = "set_saved_zone"
+SERVICE_SET_ROOM_RULE = "set_room_rule"
+SERVICE_REMOVE_ROOM_RULE = "remove_room_rule"
+SERVICE_CLEAN_SAVED_ZONES = "clean_saved_zones"
+SERVICE_REMOVE_SAVED_ZONE = "remove_saved_zone"
 SERVICE_LIVE_VIEW = "live_view"
 
 # docs/51 §1.4: config/www-relative folder the studio's Furniture tool lists.
@@ -153,6 +160,11 @@ ALL_SERVICES = (
     SERVICE_SET_SERVICE_POINT,
     SERVICE_REMOVE_SERVICE_POINT,
     SERVICE_GO_TO_SERVICE_POINT,
+    SERVICE_SET_SAVED_ZONE,
+    SERVICE_SET_ROOM_RULE,
+    SERVICE_REMOVE_ROOM_RULE,
+    SERVICE_CLEAN_SAVED_ZONES,
+    SERVICE_REMOVE_SAVED_ZONE,
     SERVICE_PIN_ROOM,
     SERVICE_SET_VACUUM_ROLE,
     SERVICE_SET_PRESETS,
@@ -430,6 +442,8 @@ CLEAN_SCHEMA = vol.Schema(
         # the Roborock app (docs/52 R7). Their part of the job cannot be
         # changed once sent.
         vol.Optional("batch"): [str],
+        # docs/54 B1: plan the rooms even where a room rule holds them now.
+        vol.Optional("ignore_rules", default=False): bool,
     }
 )
 _KIND = vol.In(["dry", "wet"])
@@ -463,6 +477,30 @@ EDIT_JOB_SCHEMA = vol.Schema(
         ),
         # Preset of the added rooms (as in `anyvac.clean`).
         vol.Optional("preset"): vol.Any(str, {str: str}),
+        # docs/54 B6: a wait in a vacuum's queue (minutes and/or an entity state).
+        vol.Optional("wait"): vol.Schema(
+            {
+                vol.Required("vacuum"): str,
+                vol.Optional("minutes"): vol.All(vol.Coerce(float), vol.Range(min=1, max=240)),
+                vol.Optional("entity_id"): str,
+                vol.Optional("state"): vol.Coerce(str),
+                vol.Optional("index"): vol.All(vol.Coerce(int), vol.Range(min=0)),
+            }
+        ),
+        # docs/54 B6: saved zones (docs/54 B5) as one queue item.
+        vol.Optional("zones"): vol.Schema(
+            {
+                vol.Required("vacuum"): str,
+                vol.Required("names"): vol.All(
+                    lambda v: [v] if isinstance(v, str) else v, [str], vol.Length(min=1, max=5)
+                ),
+                vol.Optional("kind", default="dry"): _KIND,
+                vol.Optional("index"): vol.All(vol.Coerce(int), vol.Range(min=0)),
+            }
+        ),
+        vol.Optional("end_wait"): vol.All(lambda v: [v] if isinstance(v, str) else v, [str]),
+        vol.Optional("ignore_rules", default=False): bool,
+        vol.Optional("remove_items"): vol.All(lambda v: [v] if isinstance(v, str) else v, [str]),
     }
 )
 # docs/40 §4.3 (Fáze 2): `frame: "home"` targets the point in the SHARED home
@@ -520,6 +558,61 @@ SET_SERVICE_POINT_SCHEMA = vol.Schema(
     }
 )
 SERVICE_POINT_TARGET_SCHEMA = vol.Schema(
+    {
+        vol.Optional("entity_id"): str,
+        vol.Optional("duid"): str,
+        vol.Optional("name"): vol.All(str, vol.Length(min=1, max=40)),
+    }
+)
+# docs/54 B5: saved zones. Corners like zone_clean (robot-map % or home px);
+# `from_name` renames (no corners) or moves (with them).
+SET_SAVED_ZONE_SCHEMA = vol.Schema(
+    {
+        vol.Optional("entity_id"): str,
+        vol.Optional("duid"): str,
+        vol.Required("name"): vol.All(str, vol.Length(min=1, max=40)),
+        vol.Optional("from_name"): vol.All(str, vol.Length(min=1, max=40)),
+        vol.Optional("repeat"): vol.All(vol.Coerce(int), vol.Range(min=1, max=3)),
+        vol.Optional("frame", default="robot"): vol.In(["robot", "home"]),
+        vol.Optional("x1_pct"): vol.All(vol.Coerce(float), vol.Range(min=0, max=100)),
+        vol.Optional("y1_pct"): vol.All(vol.Coerce(float), vol.Range(min=0, max=100)),
+        vol.Optional("x2_pct"): vol.All(vol.Coerce(float), vol.Range(min=0, max=100)),
+        vol.Optional("y2_pct"): vol.All(vol.Coerce(float), vol.Range(min=0, max=100)),
+        vol.Optional("x1_home_px"): vol.Coerce(float),
+        vol.Optional("y1_home_px"): vol.Coerce(float),
+        vol.Optional("x2_home_px"): vol.Coerce(float),
+        vol.Optional("y2_home_px"): vol.Coerce(float),
+    }
+)
+# docs/54 B1: room rules.
+SET_ROOM_RULE_SCHEMA = vol.Schema(
+    {
+        vol.Required("room"): vol.All(str, vol.Length(min=1)),
+        vol.Required("entity_id"): str,
+        vol.Required("state"): vol.Coerce(str),
+        vol.Optional("action", default="skip"): vol.In(["skip", "stop"]),
+        vol.Optional("resume", default=True): bool,
+    }
+)
+REMOVE_ROOM_RULE_SCHEMA = vol.Schema(
+    {
+        vol.Required("room"): vol.All(str, vol.Length(min=1)),
+        vol.Optional("entity_id"): str,
+    }
+)
+CLEAN_SAVED_ZONES_SCHEMA = vol.Schema(
+    {
+        vol.Optional("entity_id"): str,
+        vol.Optional("duid"): str,
+        vol.Required("names"): vol.All(
+            lambda v: [v] if isinstance(v, str) else v,
+            [vol.All(str, vol.Length(min=1, max=40))],
+            vol.Length(min=1, max=5),
+        ),
+        vol.Optional("repeat"): vol.All(vol.Coerce(int), vol.Range(min=1, max=3)),
+    }
+)
+REMOVE_SAVED_ZONE_SCHEMA = vol.Schema(
     {
         vol.Optional("entity_id"): str,
         vol.Optional("duid"): str,
@@ -1896,6 +1989,48 @@ def _pick_service_point(points: list[dict[str, Any]], name: str | None, duid: st
     raise HomeAssistantError(f"anyvac: vacuum '{duid}' has no service point '{name}'")
 
 
+def _apply_room_rules(coord: Any, rooms: list[str], call: ServiceCall) -> tuple[list[str], list[dict[str, Any]]]:
+    """docs/54 B1: leave out the rooms an active room rule holds now (unless the
+    call says `ignore_rules`); the rooms to plan and what was left out."""
+    if call.data.get("ignore_rules"):
+        return rooms, []
+    fn = getattr(coord, "rules_blocking", None)
+    skipped = fn(rooms) if callable(fn) else []
+    held = {s["room"] for s in skipped}
+    return [r for r in rooms if r not in held], skipped
+
+
+def _zone_item(
+    planner: Any, coord: Any, duid: str, names: list[str], kind: str, settings: dict[str, Any] | None
+) -> dict[str, Any]:
+    """docs/54 B6: saved zones of one vacuum as a queue item — one
+    `app_zoned_clean`, the pass settings of `kind`, a rough time (area × passes)."""
+    picked = _pick_saved_zones(coord.saved_zones(duid), names, duid)
+    fields = planner.settings_fields(duid, kind, settings)
+    params = zonesmod.command_params(picked)
+    area = sum((z["x2"] - z["x1"]) * (z["y2"] - z["y1"]) / 1e6 * int(z.get("repeat") or 1) for z in picked)
+    return {
+        "type": "zone", "duid": duid, "vacuum": planner.entity_of.get(duid), "kind": kind,
+        "batch": False, "room": None, "rooms": [], "segments": [],
+        "zones": [z["name"] for z in picked], "zone_params": params,
+        **fields,
+        "repeat": max(int(z.get("repeat") or 1) for z in picked),
+        "est_min": round(max(1.0, area * ZONE_MIN_PER_M2), 1),
+    }
+
+
+def _pick_saved_zones(zones: list[dict[str, Any]], names: list[str], duid: str) -> list[dict[str, Any]]:
+    """The named zones in the order asked, each once (docs/54 B5)."""
+    picked: list[dict[str, Any]] = []
+    for name in names:
+        zone = next((z for z in zones if z["name"] == name), None)
+        if zone is None:
+            raise HomeAssistantError(f"anyvac.clean_saved_zones: '{duid}' has no saved zone '{name}'")
+        if zone not in picked:
+            picked.append(zone)
+    return picked
+
+
 def _target_zone_mm_for(
     hass: HomeAssistant, duid: str, call: ServiceCall
 ) -> tuple[tuple[int, int], tuple[int, int]]:
@@ -2045,18 +2180,25 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
         # an explicit `pin` parameter on the call wins outright.
         pin = call.data.get("pin") or coord.room_pins or None
         settings = _call_settings(call.service, planner, coord, call)
+        rooms, skipped = _apply_room_rules(coord, [str(r) for r in call.data["rooms"]], call)
         items, plan = planner.build_tasks(
-            rooms=[str(r) for r in call.data["rooms"]],
+            rooms=rooms,
             mode=call.data.get("mode", "dry"),
             vacuums=call.data.get("vacuums"),
             pin=pin,
             settings=settings,
             batch=call.data.get("batch"),
         )
+        plan["skipped"] = skipped
         return items, plan, planner, settings
 
     async def _handle_clean(call: ServiceCall) -> None:
         items, plan, planner, settings = await _build(call)
+        if not items and plan.get("skipped"):
+            raise HomeAssistantError(
+                "anyvac.clean: every room is held by a room rule — "
+                + ", ".join(f"{s['room']} ({s['entity_id']} is {s['state']})" for s in plan["skipped"])
+            )
         if not items:
             raise HomeAssistantError(
                 "anyvac.clean: no capable vacuum found for the requested rooms/mode "
@@ -2064,10 +2206,12 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
             )
         _LOGGER.info("AnyVac clean: %s", {k: plan.get(k) for k in ("dry", "wet", "unassigned", "eta_min", "batch")})
         wash = {it["duid"]: planner.wash_info(it["duid"]) for it in items}
-        await _start_job(
+        runner = await _start_job(
             hass, items, mode=call.data.get("mode", "dry"), settings=settings,
             wash=wash, context=call.context, vacuums=call.data.get("vacuums"),
         )
+        for sk in plan.get("skipped") or []:
+            runner._warn(f"{sk['room']} skipped — {sk['entity_id']} is {sk['state']}")
 
     async def _handle_plan(call: ServiceCall) -> dict[str, Any]:
         items, plan, _, _ = await _build(call)
@@ -2080,11 +2224,28 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
         job = jobs[-1] if jobs else None
         add = [str(r) for r in call.data.get("add") or []]
         remove = [str(r) for r in call.data.get("remove") or []]
+        zone_req = call.data.get("zones")
+        if job is None and zone_req and not add:
+            # Saved zones alone start a job of their own (docs/54 B6).
+            planner, coord = _planner()
+            duid = planner._resolve_duid(str(zone_req["vacuum"]))
+            if duid is None:
+                raise HomeAssistantError(f"anyvac.edit_job: unknown vacuum {zone_req['vacuum']}")
+            settings = _call_settings("edit_job", planner, coord, call)
+            item = _zone_item(planner, coord, duid, zone_req["names"], zone_req["kind"], settings)
+            runner = await _start_job(
+                hass, [item], mode=zone_req["kind"], settings=settings,
+                wash={duid: planner.wash_info(duid)}, context=call.context,
+            )
+            return {"job_id": runner.job_id, "added": [it["id"] for it in runner.items()]}
         if job is None:
             if not add:
                 raise HomeAssistantError("anyvac.edit_job: no job is running")
             planner, coord = _planner()
             settings = _call_settings("edit_job", planner, coord, call)
+            add, skipped = _apply_room_rules(coord, add, call)
+            if not add:
+                raise HomeAssistantError(f"anyvac.edit_job: held by room rules: {skipped}")
             items, plan = planner.build_tasks(
                 rooms=add, mode=call.data.get("mode") or "dry", pin=call.data.get("pin") or coord.room_pins or None,
                 settings=settings, vacuums=call.data.get("vacuums"),
@@ -2099,7 +2260,7 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
             return {"job_id": runner.job_id, "added": [it["id"] for it in items]}
         out: dict[str, Any] = {
             "job_id": job.job_id, "added": [], "removed": [], "moved": False, "reassigned": [], "updated": [],
-            "retried": [],
+            "retried": [], "ended": [], "skipped": [],
         }
         settings = call.data.get("settings") or job.settings
         mode = call.data.get("mode")
@@ -2112,6 +2273,8 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
                 out["retried"] += job.retry(str(room), None if not mode or mode == "both" else mode)
             if add:
                 planner, coord = _planner()
+                add, out["skipped"] = _apply_room_rules(coord, add, call)
+            if add:
                 if call.data.get("preset"):
                     settings = _call_settings("edit_job", planner, coord, call)
                 busy = {(r, it["kind"]) for it in job.items() if it["state"] not in ("removed",) for r in it.get("rooms") or []}
@@ -2140,6 +2303,29 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
             mv = call.data.get("move")
             if mv:
                 out["moved"] = job.move(mv["room"], mv.get("kind", "dry"), mv["index"])
+            # docs/54 B6: waits and zones.
+            for item_id in call.data.get("end_wait") or []:
+                if job.end_wait(str(item_id)):
+                    out["ended"].append(str(item_id))
+            if call.data.get("remove_items"):
+                out["removed"] += job.remove_items([str(x) for x in call.data["remove_items"]])
+            wait = call.data.get("wait")
+            if wait:
+                planner, _ = _planner()
+                duid = planner._resolve_duid(str(wait["vacuum"]))
+                if duid is None:
+                    raise HomeAssistantError(f"anyvac.edit_job: unknown vacuum {wait['vacuum']}")
+                if bool(wait.get("entity_id")) != (wait.get("state") is not None):
+                    raise HomeAssistantError("anyvac.edit_job: a wait on an entity needs both entity_id and state")
+                until = {"entity_id": wait["entity_id"], "state": wait["state"]} if wait.get("entity_id") else None
+                out["added"].append(job.add_wait(duid, wait.get("minutes"), until, wait.get("index")))
+            if zone_req:
+                planner, coord = _planner()
+                duid = planner._resolve_duid(str(zone_req["vacuum"]))
+                if duid is None:
+                    raise HomeAssistantError(f"anyvac.edit_job: unknown vacuum {zone_req['vacuum']}")
+                item = _zone_item(planner, coord, duid, zone_req["names"], zone_req["kind"], settings)
+                out["added"].append(job.add_zone(item, zone_req.get("index"), planner.wash_info(duid)))
             for room, kinds in (call.data.get("pin") or {}).items():
                 if add and room in add:
                     continue  # already placed by the planner with this pin
@@ -2218,6 +2404,76 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
             blocking=True,
             context=call.context,
         )
+
+    async def _handle_set_room_rule(call: ServiceCall) -> None:
+        planner, coord = _planner()
+        try:
+            coord.set_room_rule(
+                call.data["room"], call.data["entity_id"], call.data["state"],
+                call.data["action"], call.data["resume"],
+            )
+        except ValueError as err:
+            raise HomeAssistantError(f"anyvac.set_room_rule: {err}") from err
+        for job in _active_jobs(hass):
+            if job.apply_rules(call.data["entity_id"]):
+                job._save()
+            job._watch_rules()
+
+    async def _handle_remove_room_rule(call: ServiceCall) -> None:
+        _, coord = _planner()
+        if not coord.remove_room_rule(call.data["room"], call.data.get("entity_id")):
+            raise HomeAssistantError(f"anyvac.remove_room_rule: no such rule for {call.data['room']}")
+        for job in _active_jobs(hass):
+            job._watch_rules()
+
+    async def _handle_set_saved_zone(call: ServiceCall) -> None:
+        duid = _resolve_target_duid(hass, call)
+        coord = _coordinator_for(hass, duid)
+        old = call.data.get("from_name")
+        corners = ("x1_pct", "y1_pct", "x2_pct", "y2_pct", "x1_home_px", "y1_home_px", "x2_home_px", "y2_home_px")
+        try:
+            if old and not any(k in call.data for k in corners):
+                coord.rename_saved_zone(duid, old, call.data["name"], call.data.get("repeat"))
+                return
+            (ax, ay), (bx, by) = _target_zone_mm_for(hass, duid, call)
+            if call.data.get("repeat") is not None:
+                repeat = call.data["repeat"]
+            else:  # moving keeps the passes it had
+                prev = next((z for z in coord.saved_zones(duid) if z["name"] == (old or call.data["name"])), None)
+                repeat = prev["repeat"] if prev else 1
+            coord.set_saved_zone(duid, call.data["name"], ax, ay, bx, by, repeat, old)
+        except ValueError as err:
+            raise HomeAssistantError(f"anyvac.set_saved_zone: {err}") from err
+
+    async def _handle_clean_saved_zones(call: ServiceCall) -> None:
+        duid = _resolve_target_duid(hass, call)
+        coord = _coordinator_for(hass, duid)
+        picked = _pick_saved_zones(coord.saved_zones(duid), call.data["names"], duid)
+        # The command would end the room being cleaned and the queue would send
+        # the robot on right away — the job must let go of it first.
+        busy = _job_rooms_for(_active_jobs(hass), duid)
+        if busy:
+            raise HomeAssistantError(
+                f"anyvac.clean_saved_zones: '{duid}' still has rooms in the running job "
+                f"({', '.join(busy)}) — cancel the job or remove them first"
+            )
+        entity = call.data.get("entity_id") or vacuum_entity_for_duid(hass, duid)
+        if not entity:
+            raise HomeAssistantError(f"anyvac.clean_saved_zones: no vacuum entity for duid '{duid}'")
+        await hass.services.async_call(
+            "vacuum",
+            "send_command",
+            {"entity_id": entity, "command": "app_zoned_clean",
+             "params": zonesmod.command_params(picked, call.data.get("repeat"))},
+            blocking=True,
+            context=call.context,
+        )
+
+    async def _handle_remove_saved_zone(call: ServiceCall) -> None:
+        duid = _resolve_target_duid(hass, call)
+        removed = _coordinator_for(hass, duid).remove_saved_zone(duid, call.data.get("name"))
+        if call.data.get("name") and not removed:
+            raise HomeAssistantError(f"anyvac.remove_saved_zone: no zone '{call.data['name']}' for '{duid}'")
 
     async def _handle_zone_clean(call: ServiceCall) -> None:
         duid = _resolve_target_duid(hass, call)
@@ -3040,6 +3296,11 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
         (SERVICE_SET_SERVICE_POINT, _handle_set_service_point, SET_SERVICE_POINT_SCHEMA, SupportsResponse.NONE),
         (SERVICE_REMOVE_SERVICE_POINT, _handle_remove_service_point, SERVICE_POINT_TARGET_SCHEMA, SupportsResponse.NONE),
         (SERVICE_GO_TO_SERVICE_POINT, _handle_go_to_service_point, SERVICE_POINT_TARGET_SCHEMA, SupportsResponse.NONE),
+        (SERVICE_SET_SAVED_ZONE, _handle_set_saved_zone, SET_SAVED_ZONE_SCHEMA, SupportsResponse.NONE),
+        (SERVICE_SET_ROOM_RULE, _handle_set_room_rule, SET_ROOM_RULE_SCHEMA, SupportsResponse.NONE),
+        (SERVICE_REMOVE_ROOM_RULE, _handle_remove_room_rule, REMOVE_ROOM_RULE_SCHEMA, SupportsResponse.NONE),
+        (SERVICE_CLEAN_SAVED_ZONES, _handle_clean_saved_zones, CLEAN_SAVED_ZONES_SCHEMA, SupportsResponse.NONE),
+        (SERVICE_REMOVE_SAVED_ZONE, _handle_remove_saved_zone, REMOVE_SAVED_ZONE_SCHEMA, SupportsResponse.NONE),
         (SERVICE_CANCEL, _handle_cancel, CANCEL_SCHEMA, SupportsResponse.NONE),
         (SERVICE_LIVE_VIEW, _handle_live_view, LIVE_VIEW_SCHEMA, SupportsResponse.NONE),
         (SERVICE_EDIT_JOB, _handle_edit_job, EDIT_JOB_SCHEMA, SupportsResponse.OPTIONAL),

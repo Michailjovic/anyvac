@@ -76,6 +76,7 @@ class AnyVacMapSensor(CoordinatorEntity[AnyVacCoordinator], SensorEntity):
         {
             "vacuum_position", "charger", "calibration_points", "path", "mop_path", "rooms",
             "image_dims", "cleaned_rooms", "rooms_last_cleaned", "rooms_estimate",
+            "rooms_estimate_confidence",
             "vacuum_room", "vacuum_room_name", "in_cleaning", "clean_type", "mop_signal", "duid",
             "path_points", "mop_path_points", "calib_debug", "selected_rooms",
             "rooms_progress", "rooms_coverage", "path_dry", "path_dry_points", "path_wet", "path_wet_points",
@@ -98,9 +99,9 @@ class AnyVacMapSensor(CoordinatorEntity[AnyVacCoordinator], SensorEntity):
             # docs/51 §2.5 — reach mask meta (the raster itself is the image entity).
             "reach",
             # docs/52 §5 item 7 — named service points per vacuum.
-            "service_points",
+            "service_points", "saved_zones", "room_rules",
             "travel_min",
-            "battery_model",
+            "battery_model", "battery_health",
             "wash_min",
             # 1.66.0 — vacuum role for the planner (roles.py).
             "role", "role_set", "role_effective",
