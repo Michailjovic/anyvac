@@ -6,6 +6,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.80.0] - 2026-12-16
+
+Pairs with card 1.80.0. docs/55 §8.
+
+- **A mop held by a failed dry pass now waits instead of giving up.** When the
+  vacuuming of a room ends on a robot error, interrupted or left mostly undone,
+  its wet pass stays in the queue (`held: "dry_failed"` on the `job_progress`
+  row, no times) and the job stays open. Until 1.79 the wet pass was blocked as
+  "dry pass failed" and the job ended. Ways out: Retry (vacuum again, then
+  mop), the robot finishing the room on its own — e.g. freed and started again
+  from the Roborock app — which now counts as done and lets the mop go,
+  removing the dry pass (mop anyway), or Cancel. A saved job from 1.77–1.79
+  restores the old blocked mop as held.
+- `_adopt_finished` (was `_adopt_unaccepted`): a blocked room the robot then
+  cleaned completely counts as done for the reasons `error`, `interrupted`,
+  `stopped early` and `could not reach the room` too, not only "command not
+  accepted". A row still `incomplete` never counts.
+- Field 2026-12-16: S6 stuck on the vertical bumper (error 21) in the Living
+  room, freed by hand; S8's mop of that room waited for it.
+
 ## [1.79.0] - 2026-12-16
 
 Pairs with card 1.79.0. docs/56.

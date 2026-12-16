@@ -253,21 +253,35 @@ class JobRunner:
                     held.append(other)
         return held
 
-    def _block_orphan_wet(self) -> None:
-        """A wet item whose dry pass failed would wait forever: it is blocked
-        too, as "dry pass failed", so the job can end and the card offers Retry
-        (docs/55)."""
+    def _hold_orphan_wet(self) -> None:
+        """A wet item whose dry pass failed (docs/55 §8, 1.80.0).
+
+        It stays in the queue, marked `held: "dry_failed"`, and the job stays
+        open: the mop goes once the vacuuming is done after all — Retry, or the
+        robot finishing the room on its own (from the app, `_adopt_finished`).
+        The user's other ways out are removing the failed dry pass (mop
+        anyway) or cancelling the job. Until 1.79 the mop was blocked as
+        "dry pass failed" and the job ended (field 2026-12-16: S6 got stuck,
+        was freed and went on; the mop must wait for it, not give up)."""
         for q in self.queues.values():
             for it in q["items"]:
-                if it["state"] != "queued" or it.get("kind") != "wet" or it.get("type"):
+                if it.get("kind") != "wet" or it.get("type"):
+                    continue
+                if it["state"] == "blocked" and it.get("reason") == "dry pass failed":
+                    # A job saved by 1.77–1.79: back to the queue, held.
+                    it["state"] = "queued"
+                    it.pop("reason", None)
+                    it.pop("done_at", None)
+                if it["state"] != "queued":
                     continue
                 held = self._dry_holding(it)
                 if held and all(o["state"] == "blocked" for o in held):
-                    it["state"] = "blocked"
-                    it["reason"] = "dry pass failed"
-                    it["done_at"] = _iso(dt_util.utcnow())
-                    self._warn(f"{q['vacuum']}: {', '.join(it.get('rooms') or [])} — mopping held, the vacuuming did not finish")
-                    _LOGGER.info("AnyVac job %s: %s %s held, its dry pass failed", self.job_id, q["vacuum"], it.get("rooms"))
+                    if it.get("held") != "dry_failed":
+                        it["held"] = "dry_failed"
+                        self._warn(f"{q['vacuum']}: {', '.join(it.get('rooms') or [])} — mopping waits, the vacuuming did not finish")
+                        _LOGGER.info("AnyVac job %s: %s %s waits, its dry pass failed", self.job_id, q["vacuum"], it.get("rooms"))
+                elif it.get("held"):
+                    it.pop("held", None)
 
     def _occupied(self, q: dict[str, Any]) -> set[str]:
         """Rooms another robot was sent to or is cleaning (docs/53 P4: two
@@ -434,7 +448,7 @@ class JobRunner:
                 q["phase"] = wait
                 continue
             await self._send(q, nxt, dd)
-        self._block_orphan_wet()
+        self._hold_orphan_wet()
         self._watch_settings()
         self._watch_waits()
         self._watch_rules()
@@ -986,7 +1000,7 @@ class JobRunner:
             return
         it = self._current(q)
         if it is None:
-            self._adopt_unaccepted(q, data)
+            self._adopt_finished(q, data)
             return
         if it["state"] == "sent" and not data.get("rooms_result"):
             # The previous task's end, reported after we sent the next one.
@@ -1044,17 +1058,28 @@ class JobRunner:
         self._save()
         await self._step()
 
-    def _adopt_unaccepted(self, q: dict[str, Any], data: dict[str, Any]) -> None:
-        """A room blocked as "command not accepted" that the robot then cleaned
-        after all: the task's result says so — take it as done instead of
-        leaving the job thinking the room was never cleaned."""
-        cleaned = {r.get("room") for r in data.get("rooms_result") or [] if r.get("cleaned")}
+    # Blocked rooms a robot may still clean on its own (the app, a resumed
+    # task): its task's result then counts. Rule holds and a water shortage
+    # stay with their own way back.
+    ADOPTABLE = frozenset({"command not accepted", "error", "interrupted", "stopped early",
+                           "could not reach the room"})
+
+    def _adopt_finished(self, q: dict[str, Any], data: dict[str, Any]) -> None:
+        """A blocked room the robot then cleaned after all — "command not
+        accepted" (field 2026-11-26), or, 1.80.0, one it got stuck in, was
+        freed and finished from the app (docs/55 §8): the task's result says
+        so, take it as done. A dry pass done that way lets its mop go."""
+        cleaned = {
+            r.get("room") for r in data.get("rooms_result") or []
+            if r.get("cleaned") and not r.get("incomplete")
+        }
         changed = False
         for it in q["items"]:
-            if (it["state"] == "blocked" and it.get("reason") == "command not accepted"
+            if (it["state"] == "blocked" and it.get("reason") in self.ADOPTABLE
                     and set(it.get("rooms") or []) and set(it.get("rooms") or []) <= cleaned):
                 it["state"] = "done"
                 it.pop("reason", None)
+                it.pop("error", None)
                 it["done_at"] = _iso(dt_util.utcnow())
                 it["result"] = [r for r in data.get("rooms_result") or [] if r.get("room") in (it.get("rooms") or [])]
                 if it.get("kind") == "dry":
@@ -1062,6 +1087,10 @@ class JobRunner:
                 changed = True
                 _LOGGER.info("AnyVac job %s: %s %s cleaned after all", self.job_id, q["vacuum"], it["rooms"])
         if changed:
+            for it in q["items"]:
+                if it["state"] == "done" and it.get("kind") == "dry":
+                    for room in it.get("rooms") or []:
+                        self._requeue_held_wet(room)
             self._save()
             self.hass.async_create_task(self._locked_step())
 
@@ -1314,7 +1343,7 @@ class JobRunner:
             return
         # A robot whose room was blocked as "command not accepted" but which is
         # cleaning anyway may well be doing that room: wait for its task to end
-        # (`_adopt_unaccepted`) instead of closing the job under it.
+        # (`_adopt_finished`) instead of closing the job under it.
         unsure = [
             q for q in self.queues.values()
             if any(it["state"] == "blocked" and it.get("reason") == "command not accepted" for it in q["items"])
@@ -1695,7 +1724,8 @@ class JobRunner:
         # docs/55: Retry on a mop held by a failed dry pass retries that dry
         # pass too — vacuum first, then mop.
         held = any(
-            it["state"] == "blocked" and it.get("reason") == "dry pass failed"
+            ((it["state"] == "blocked" and it.get("reason") == "dry pass failed")
+             or (it["state"] == "queued" and it.get("held") == "dry_failed"))
             and room in (it.get("rooms") or [])
             for it in self.items()
         ) if kind == "wet" else False
@@ -1711,7 +1741,7 @@ class JobRunner:
                     it["attempts"] = 0
                     it.pop("error", None)
                     changed.append(it["id"])
-        if kind == "dry":
+        if kind == "dry" or held:
             # The mop waits for the vacuum again (docs/55).
             changed += self._requeue_held_wet(room)
         if changed:
@@ -1719,16 +1749,20 @@ class JobRunner:
         return changed
 
     def _requeue_held_wet(self, room: str) -> list[str]:
-        """Wet items blocked as "dry pass failed" in `room` go back to their
-        queue: the dry pass is retried or the user removed it (docs/55)."""
+        """Wet items held by a failed dry pass in `room` are plain queued items
+        again: the dry pass is retried, done after all, or the user removed it
+        (docs/55). Blocked "dry pass failed" = a job saved by 1.77–1.79."""
         out: list[str] = []
         for q in self.queues.values():
             for it in q["items"]:
-                if (it["state"] == "blocked" and it.get("reason") == "dry pass failed"
-                        and room in (it.get("rooms") or [])):
+                if room not in (it.get("rooms") or []):
+                    continue
+                if it["state"] == "blocked" and it.get("reason") == "dry pass failed":
                     it["state"] = "queued"
                     it.pop("reason", None)
                     it.pop("done_at", None)
+                    out.append(it["id"])
+                elif it["state"] == "queued" and it.pop("held", None):
                     out.append(it["id"])
         return out
 

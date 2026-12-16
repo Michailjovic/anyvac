@@ -6,9 +6,9 @@ as vacuumed, so S8 mopped it at 16:09.
 
 Two sides: the coordinator records the robot's own error inside a task and
 marks the room `incomplete` (no `room_done` either); the runner blocks the dry
-item as "error" and keeps the wet gate shut — the wet item ends blocked as
-"dry pass failed" so the job can end, and Retry / removing the dry pass lets
-the mop go again.
+item as "error" and keeps the wet gate shut. Since 1.80.0 (docs/55 §8) the wet
+item stays queued, `held: "dry_failed"`, and the job stays open: Retry, the
+robot finishing the room on its own, removing the dry pass, or Cancel.
 """
 from __future__ import annotations
 
@@ -54,10 +54,12 @@ async def test_trapped_dry_pass_keeps_the_mop_out(monkeypatch) -> None:
     assert dry["state"] == "blocked" and dry["reason"] == "error" and dry["error"] == "robot_trapped"
     assert "Living room" not in runner.dry_rooms_done
     assert rig.hass.services.sent(S8) == []  # the mop never went in
-    assert wet["state"] == "blocked" and wet["reason"] == "dry pass failed"
-    # The job can end; both rooms are reported blocked.
-    fin = rig.hass.bus.of("anyvac_job_finished")
-    assert fin and {(b["kind"], b["reason"]) for b in fin[-1]["blocked"]} == {("dry", "error"), ("wet", "dry pass failed")}
+    # 1.80.0: the mop waits in the queue and the job stays open for the user.
+    assert wet["state"] == "queued" and wet["held"] == "dry_failed"
+    assert not runner._closed and not rig.hass.bus.of("anyvac_job_finished")
+    # Cancel still ends it all.
+    runner.finish()
+    assert runner._closed
 
 
 @pytest.mark.asyncio
@@ -88,9 +90,9 @@ async def test_retry_of_the_dry_pass_brings_the_mop_back(monkeypatch) -> None:
     await rig.drain()
     await rig.dock(s6)
     wet = next(it for it in runner.items() if it["kind"] == "wet")
-    assert wet["reason"] == "dry pass failed"
+    assert wet["held"] == "dry_failed"
     assert runner.retry("Living room", "dry")
-    assert wet["state"] == "queued"
+    assert wet["state"] == "queued" and "held" not in wet
     await rig.poll()
     # Kitchen was sent first (S6 carried on), then the retried Living room.
     await rig.finish_room(s6, ["Kitchen"])
@@ -166,7 +168,7 @@ async def test_retry_on_the_held_mop_retries_the_vacuuming_first(monkeypatch) ->
     rig.hass.bus.async_fire("anyvac_clean_finished", {"duid": "s6", "vacuum": S6, **_trapped(rig, s6, "Living room")})
     await rig.drain()
     await rig.dock(s6)
-    assert runner._closed  # nothing left: the job ended with both blocked
+    assert not runner._closed  # 1.80.0: the held mop keeps the job open
     rig2 = Rig(monkeypatch)
     s6b = rig2.add("s6", S6)
     rig2.add("s8", S8, wet=True)
@@ -201,7 +203,7 @@ async def test_dry_room_left_mostly_undone_keeps_the_mop_out(monkeypatch) -> Non
     dry = next(it for it in runner.items() if it["kind"] == "dry")
     wet = next(it for it in runner.items() if it["kind"] == "wet")
     assert dry["state"] == "blocked" and dry["reason"] == "stopped early" and "error" not in dry
-    assert wet["reason"] == "dry pass failed"
+    assert wet["state"] == "queued" and wet["held"] == "dry_failed"
     assert rig.hass.services.sent(S8) == []
 
 
@@ -289,3 +291,63 @@ async def test_interrupted_dry_room_keeps_the_mop_out(monkeypatch) -> None:
     dry = next(it for it in runner.items() if it["kind"] == "dry")
     assert dry["state"] == "blocked" and dry["reason"] == "interrupted"
     assert rig.hass.services.sent(S8) == []
+
+
+# docs/55 §8 (1.80.0) — field 2026-12-16: S6 stuck in the Living room
+# (vertical bumper), freed by hand. The mop waits; the room finished by the
+# robot later (from the app) releases it.
+
+@pytest.mark.asyncio
+async def test_room_finished_from_the_app_after_the_block_lets_the_mop_go(monkeypatch) -> None:
+    rig = Rig(monkeypatch)
+    s6 = rig.add("s6", S6)
+    rig.add("s8", S8, wet=True)
+    runner = await _job(rig, [item("s6", S6, "dry", "Living room", 18),
+                              item("s8", S8, "wet", "Living room", 16)])
+    s6.data.update(status_state="idle")
+    rig.hass.bus.async_fire("anyvac_clean_finished", {"duid": "s6", "vacuum": S6, **_trapped(rig, s6, "Living room")})
+    await rig.drain()
+    await rig.dock(s6)
+    assert rig.hass.services.sent(S8) == []
+    # The user starts the room again from the Roborock app; it finishes.
+    s6.data.update(in_cleaning=True, status_state="segment_cleaning")
+    await rig.finish_room(s6, ["Living room"])
+    await rig.dock(s6)
+    dry = next(it for it in runner.items() if it["kind"] == "dry")
+    wet = next(it for it in runner.items() if it["kind"] == "wet")
+    assert dry["state"] == "done" and "error" not in dry
+    assert "held" not in wet
+    assert rig.hass.services.sent(S8) == [[16]]
+
+
+@pytest.mark.asyncio
+async def test_unfinished_again_from_the_app_keeps_the_mop_waiting(monkeypatch) -> None:
+    rig = Rig(monkeypatch)
+    s6 = rig.add("s6", S6)
+    rig.add("s8", S8, wet=True)
+    runner = await _job(rig, [item("s6", S6, "dry", "Living room", 18),
+                              item("s8", S8, "wet", "Living room", 16)])
+    s6.data.update(status_state="idle")
+    rig.hass.bus.async_fire("anyvac_clean_finished", {"duid": "s6", "vacuum": S6, **_trapped(rig, s6, "Living room")})
+    await rig.drain()
+    await rig.dock(s6)
+    s6.data.update(in_cleaning=True, status_state="segment_cleaning")
+    rig.hass.bus.async_fire("anyvac_clean_finished", {"duid": "s6", "vacuum": S6, **_trapped(rig, s6, "Living room")})
+    await rig.drain()
+    await rig.dock(s6)
+    assert next(it for it in runner.items() if it["kind"] == "dry")["state"] == "blocked"
+    assert rig.hass.services.sent(S8) == []
+
+
+def test_saved_job_with_a_blocked_mop_is_held_instead(monkeypatch) -> None:
+    """A job saved by 1.77–1.79 ("dry pass failed" blocked) restores as held."""
+    rig = Rig(monkeypatch)
+    rig.add("s6", S6)
+    rig.add("s8", S8, wet=True)
+    runner = jr.JobRunner(rig.hass, [item("s6", S6, "dry", "Living room", 18),
+                                     item("s8", S8, "wet", "Living room", 16)], mode="both")
+    dry, wet = runner.items()
+    dry.update(state="blocked", reason="error")
+    wet.update(state="blocked", reason="dry pass failed", done_at="x")
+    runner._hold_orphan_wet()
+    assert wet["state"] == "queued" and wet["held"] == "dry_failed" and "reason" not in wet

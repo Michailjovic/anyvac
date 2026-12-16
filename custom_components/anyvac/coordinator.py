@@ -2722,6 +2722,11 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                         row["overrun_min"] = round(
                             (now - start).total_seconds() / 60.0 - float(it["overrun_est"]), 1
                         )
+                if it.get("held"):
+                    # docs/55 §8: the mop waits for a dry pass that failed —
+                    # no time to give it (Retry, the robot or Cancel decide).
+                    row["held"] = it["held"]
+                    row["start_at"] = row["finish_at"] = None
                 if it.get("kind") == "wet" and state == "queued":
                     row["waits_for"] = sorted(
                         {v for room in it.get("rooms") or [] for v in dry_open.get(room, ())} - {entity, None}
