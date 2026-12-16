@@ -86,7 +86,10 @@ class AnyVacOptionsFlow(OptionsFlow):
         """{vacuum entity_id: duid} of the vacuums AnyVac knows right now."""
         coord = getattr(self.config_entry, "runtime_data", None)
         out: dict[str, str] = {}
-        for duid in (getattr(coord, "data", None) or {}):
+        # 1.79.0: a vacuum "not managed by AnyVac" has no data, but must stay
+        # in the list so it can be brought back.
+        ignored = getattr(coord, "ignored_duids", frozenset()) if coord is not None else frozenset()
+        for duid in [*(getattr(coord, "data", None) or {}), *sorted(ignored)]:
             ent = vacuum_entity_for_duid(self.hass, duid)
             if ent:
                 out[ent] = duid
@@ -100,10 +103,19 @@ class AnyVacOptionsFlow(OptionsFlow):
         vacuums = self._vacuums()
         if user_input is not None:
             roles = user_input.pop(ROLES_SECTION, None) or {}
+            reload = False
             for ent, role in roles.items():
                 duid = vacuums.get(ent)
                 if duid and role in ROLES and coord is not None:
-                    coord.set_vacuum_role(duid, role)
+                    reload |= coord.set_vacuum_role(duid, role, reload=False)
+            if reload and coord is not None:
+                # 1.79.0: a vacuum went in or out of AnyVac. Changed options
+                # reload the entry anyway (update listener); otherwise do it here.
+                await coord.async_save_roles()
+                if user_input == dict(self.config_entry.options):
+                    self.hass.async_create_task(
+                        self.hass.config_entries.async_reload(self.config_entry.entry_id)
+                    )
             return self.async_create_entry(title="", data=user_input)
         fields: dict[Any, Any] = {}
         if vacuums and coord is not None:

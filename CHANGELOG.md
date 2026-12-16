@@ -6,6 +6,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.79.0] - 2026-12-16
+
+Pairs with card 1.79.0. docs/56.
+
+- **"Not managed by AnyVac".** New role `ignored` in the options ("Vacuum
+  roles") and in `anyvac.set_vacuum_role`. Such a vacuum is left out of
+  AnyVac entirely: no map sensor and reach images (existing ones are removed
+  from the entity registry), no home frame, no live position, not heard by
+  the error recorder, never planned. Its learned data (estimates, history,
+  reach masks, presets) stays, so another role brings it back as it was. The
+  form still lists it. Changing to or from it reloads the integration once
+  (the options flow reloads only when the update listener will not).
+- `roles.effective("ignored")` gives no passes; `managed_coords()` is the
+  single filter on the Roborock coordinators AnyVac reads.
+
 ## [1.78.0] - 2026-12-16
 
 Pairs with card 1.77.1 (card unchanged). docs/55 §7.

@@ -123,6 +123,12 @@ APP_SEQUENCE_TTL_S = 3600
 WASH_STATES = {"washing_the_mop", "washing_the_mop_2"}
 
 
+def managed_coords(coords: list[Any], ignored: frozenset[str] | set[str]) -> list[Any]:
+    """The Roborock coordinators AnyVac reads: all but the vacuums the user set
+    to "not managed by AnyVac" (role `ignored`, 1.79.0)."""
+    return [c for c in coords if getattr(c, "duid", None) not in ignored]
+
+
 def _clean_sequence_segments(resp: Any) -> list[int]:
     """Segment ids of a `get_clean_sequence` answer, in order. The firmware
     answers a flat list (``[16, 19, 17]``); tolerate one level of wrapping."""
@@ -2477,6 +2483,11 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
     def vacuum_role(self, duid: str) -> str:
         return self.vacuum_roles.get(duid) or rolesmod.DEFAULT_ROLE
 
+    @property
+    def ignored_duids(self) -> frozenset[str]:
+        """Vacuums the user set to "not managed by AnyVac" (role `ignored`)."""
+        return frozenset(d for d, r in self.vacuum_roles.items() if r == rolesmod.IGNORED)
+
     def role_attrs(self, duid: str) -> dict[str, Any]:
         """What the map sensor publishes: the role, whether the user set it, and
         the passes the planner will give this vacuum without `vacuums`."""
@@ -2488,18 +2499,34 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             "role_effective": rolesmod.effective(role, device.data if device else None),
         }
 
-    def set_vacuum_role(self, duid: str, role: str) -> None:
+    def set_vacuum_role(self, duid: str, role: str, *, reload: bool = True) -> bool:
         """Set a vacuum's role (anyvac.set_vacuum_role, options flow). Stored even
         for `auto`, so a card knows the role was chosen and does not migrate."""
         if role not in rolesmod.ROLES:
             raise ValueError(f"unknown role {role!r}")
         if not hasattr(self, "_vacuum_roles"):
             self._vacuum_roles = {}
-        if self._vacuum_roles.get(duid) == role:
-            return
+        old = self._vacuum_roles.get(duid)
+        if old == role:
+            return False
         self._vacuum_roles[duid] = role
+        if rolesmod.IGNORED in (old, role):
+            # 1.79.0: in or out of AnyVac — its entities come or go, so the
+            # entry reloads; the role is written first so the reload sees it.
+            # Returns True; with `reload=False` the caller reloads (options flow).
+            if reload and getattr(self, "config_entry", None) is not None:
+                self.hass.async_create_task(self._save_roles_and_reload())
+            return True
         self._delay_save(self._roles_store, lambda: dict(self._vacuum_roles), 1)
         self.async_update_listeners()
+        return False
+
+    async def async_save_roles(self) -> None:
+        await self._roles_store.async_save(dict(self._vacuum_roles))
+
+    async def _save_roles_and_reload(self) -> None:
+        await self.async_save_roles()
+        await self.hass.config_entries.async_reload(self.config_entry.entry_id)
 
     def presets_for(self, duid: str) -> list[dict[str, Any]]:
         entry = (getattr(self, "_presets", None) or {}).get(duid) or {}
@@ -5160,9 +5187,11 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         """Read every Roborock v1 coordinator and normalise its map data."""
         result: dict[str, AnyVacDevice] = {}
         all_coords: list[Any] = []
+        # 1.79.0: vacuums set to "not managed by AnyVac" are not read at all.
+        ignored = self.ignored_duids
         for rb_entry in self.hass.config_entries.async_entries(ROBOROCK_DOMAIN):
             runtime = getattr(rb_entry, "runtime_data", None)
-            coords = getattr(runtime, "v1", None) or []
+            coords = managed_coords(getattr(runtime, "v1", None) or [], ignored)
             all_coords.extend(coords)
             for coord in coords:
                 try:

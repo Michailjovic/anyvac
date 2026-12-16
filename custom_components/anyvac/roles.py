@@ -6,6 +6,11 @@ a voice assistant — gets the same plan from ``anyvac.clean`` / ``anyvac.plan``
 without passing ``vacuums``. ``auto`` (the default) keeps the behaviour from
 before roles existed: the pass the hardware can do.
 
+``ignored`` (1.79.0) is not a pass choice: the vacuum is not managed by AnyVac
+at all — no map sensor, no reach images, no home frame, no live position, no
+error recorder, never planned. Its learned data stays, so setting another role
+brings it back as it was. Changing to or from it reloads the integration.
+
 A role never makes a vacuum do a pass its hardware cannot: the effective
 passes are the role's passes AND the capability. An explicit ``vacuums``
 restriction or a ``pin`` on the call still wins over the role.
@@ -15,8 +20,9 @@ from __future__ import annotations
 
 from typing import Any
 
-ROLES: tuple[str, ...] = ("auto", "dry", "wet", "both")
+ROLES: tuple[str, ...] = ("auto", "dry", "wet", "both", "ignored")
 DEFAULT_ROLE = "auto"
+IGNORED = "ignored"
 
 
 def capable(data: dict[str, Any] | None, kind: str) -> bool:
@@ -33,6 +39,8 @@ def role_allows(role: str | None, kind: str) -> bool:
         return kind == "dry"
     if role == "wet":
         return kind == "wet"
+    if role == IGNORED:
+        return False
     return True  # auto, both, unknown
 
 

@@ -2220,14 +2220,18 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
 
     def _vacuum_duid(svc: str, ref: str) -> str:
         """A vacuum given by duid or any of its entity ids."""
-        duid = ref if any(ref in (c.data or {}) for c in _coordinators(hass)) else duid_for_entity(hass, ref)
+        known = any(ref in (c.data or {}) or ref in c.ignored_duids for c in _coordinators(hass))
+        duid = ref if known else duid_for_entity(hass, ref)
         if not duid:
             raise HomeAssistantError(f"anyvac.{svc}: unknown vacuum {ref}")
         return duid
 
     async def _handle_set_vacuum_role(call: ServiceCall) -> None:
         duid = _vacuum_duid("set_vacuum_role", str(call.data["vacuum"]))
-        _coordinator_for(hass, duid).set_vacuum_role(duid, call.data["role"])
+        # 1.79.0: a vacuum set to "not managed" is not in any coordinator's
+        # data — it is brought back through the coordinator that ignores it.
+        coord = next((c for c in _coordinators(hass) if duid in c.ignored_duids), None)
+        (coord or _coordinator_for(hass, duid)).set_vacuum_role(duid, call.data["role"])
 
     async def _handle_set_presets(call: ServiceCall) -> None:
         duid = _vacuum_duid("set_presets", str(call.data["vacuum"]))

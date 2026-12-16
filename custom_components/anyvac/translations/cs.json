@@ -31,7 +31,7 @@
         "sections": {
           "vacuum_roles": {
             "name": "Role vysavačů",
-            "description": "Které průchody plánovač dá kterému vysavači, když se úklid spustí bez určení vysavačů (jiná karta, automatizace, hlasový asistent, karta AnyVac). Role nikdy nedá vysavači průchod, který hardware neumí."
+            "description": "Které průchody plánovač dá kterému vysavači, když se úklid spustí bez určení vysavačů (jiná karta, automatizace, hlasový asistent, karta AnyVac). Role nikdy nedá vysavači průchod, který hardware neumí. „Nespravuje AnyVac“ vysavač z AnyVacu úplně vyřadí (žádné entity, plánování ani záznam); jeho naučená data zůstanou. Uložení této volby integraci znovu načte."
           }
         }
       }
@@ -723,7 +723,8 @@
         "auto": "Automaticky (co umí hardware)",
         "dry": "Sucho (jen vysávání)",
         "wet": "Mokro (jen mopování)",
-        "both": "Obojí (sucho i mokro)"
+        "both": "Obojí (sucho i mokro)",
+        "ignored": "Nespravuje AnyVac"
       }
     }
   }

@@ -31,7 +31,7 @@
         "sections": {
           "vacuum_roles": {
             "name": "Vacuum roles",
-            "description": "Which passes the planner gives each vacuum when a clean is started without naming vacuums (another card, an automation, a voice assistant, the AnyVac card). A role never makes a vacuum do a pass its hardware cannot."
+            "description": "Which passes the planner gives each vacuum when a clean is started without naming vacuums (another card, an automation, a voice assistant, the AnyVac card). A role never makes a vacuum do a pass its hardware cannot. \"Not managed by AnyVac\" leaves the vacuum out of AnyVac entirely (no entities, never planned, not recorded); its learned data is kept. Saving this choice reloads the integration."
           }
         }
       }
@@ -43,7 +43,8 @@
         "auto": "Auto (what the hardware can do)",
         "dry": "Dry (vacuum only)",
         "wet": "Wet (mop only)",
-        "both": "Both (dry or wet)"
+        "both": "Both (dry or wet)",
+        "ignored": "Not managed by AnyVac"
       }
     }
   }

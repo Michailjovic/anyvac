@@ -21,6 +21,7 @@ import shutil
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN, STORE_KEYS
@@ -76,6 +77,20 @@ def _install_blueprints(hass: HomeAssistant) -> None:
         _LOGGER.warning("AnyVac: could not install notification blueprints: %s", err)
 
 
+def _remove_ignored_entities(hass: HomeAssistant, entry: ConfigEntry, ignored: frozenset[str]) -> None:
+    """1.79.0: a vacuum set to "not managed by AnyVac" loses its AnyVac entities
+    (map sensor, reach images). Its learned data stays in the stores."""
+    if not ignored:
+        return
+    reg = er.async_get(hass)
+    suffixes = ("_anyvac_map", "_anyvac_reach", "_anyvac_reach_home")
+    for ent in er.async_entries_for_config_entry(reg, entry.entry_id):
+        uid = ent.unique_id or ""
+        if any(uid == f"{duid}{sfx}" for duid in ignored for sfx in suffixes):
+            reg.async_remove(ent.entity_id)
+            _LOGGER.info("AnyVac: removed %s — its vacuum is not managed by AnyVac", ent.entity_id)
+
+
 async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload on an options change (1.1.0) — the coordinator reads its options
     once at construction, so a reload is what applies them."""
@@ -87,6 +102,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.async_add_executor_job(_install_blueprints, hass)
     coordinator = AnyVacCoordinator(hass, entry)
     await coordinator.async_config_entry_first_refresh()
+    _remove_ignored_entities(hass, entry, coordinator.ignored_duids)
     entry.runtime_data = coordinator
     # docs/47: the coordinator listens on the Roborock coordinators; drop those
     # listeners on unload (a reload creates a fresh coordinator that re-subscribes).

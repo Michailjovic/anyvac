@@ -939,7 +939,9 @@ set_vacuum_role:
       name: Role
       description: >-
         `dry` = vacuuming only, `wet` = mopping only, `both` = either pass,
-        `auto` = what the hardware can do (the default).
+        `auto` = what the hardware can do (the default), `ignored` = not
+        managed by AnyVac at all (no entities, never planned; its learned data
+        is kept). Changing to or from `ignored` reloads the integration.
       required: true
       selector:
         select:
@@ -948,6 +950,7 @@ set_vacuum_role:
             - dry
             - wet
             - both
+            - ignored
 
 set_layers:
   name: Set map layers
