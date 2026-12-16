@@ -6,6 +6,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.77.0] - 2026-12-16
+
+Pairs with card 1.77.0. docs/55.
+
+- **A robot error stops the mop.** Field 2026-12-15: S6 got trapped in the
+  Living room at 21 % of its floor, the user freed it, the task ended — and
+  the room counted as vacuumed, so S8 mopped it an hour later.
+  - The coordinator notes the robot's own error inside a task (code, room,
+    time). A room hit by an error that covered less than 80 % of its
+    reachable floor afterwards is `incomplete` in `rooms_result` (with
+    `error`), fires no `room_done` and stamps no history. `clean_finished`
+    carries `errors`.
+  - The runner blocks such a dry item as `error` (`job_progress` item
+    `error`: the code). A dry pass that did not end done (error, not reached,
+    not accepted) keeps the wet gate shut; a wet item that would wait for it
+    forever is blocked as `dry pass failed`, so the job can end.
+  - A vacuum pass that left a room under 50 % of its reachable floor is
+    `incomplete` too, even with no error code (`stopped_early` in the row,
+    item reason `stopped early`). Field 2026-12-16: S6 got stuck in the
+    Living room, the firmware reported no error, turned home after 7 min at
+    40 % and stopped there. Mop passes are judged by errors only (some rooms'
+    mop floor reads low on every pass).
+  - `edit_job retry` on the dry pass (or on the held wet one) requeues both;
+    `edit_job remove` of the failed dry pass (blocked items can be removed
+    now) lets the mop go.
+- **`anyvac.probe_dps` (debug, admin).** Listens to everything one vacuum
+  pushes over the local connection and the Roborock cloud for up to 4 h,
+  including what python-roborock drops (legacy JSON-RPC events in data point
+  102, unknown data points), and writes it to `anyvac/debug/dps_<vacuum>_<time>.jsonl`
+  in the config folder. Answers to requests are only counted
+  (`include_rpc` writes them too). Returns at once; a second call returns
+  the state and the last 100 notable messages, `stop: true` ends it. Field
+  2026-12-16: the app showed "stuck" for the S6 while HA saw no error — this
+  shows whether the robot pushes it at all (python-roborock PR #1108).
+
 ## [1.76.0] - 2026-12-16
 
 Pairs with card 1.76.0. docs/54 B1.

@@ -88,6 +88,17 @@ LOW_BATTERY_RETURN_PCT = 25
 # S8 drove home in the middle of Bathroom at 15.2 min of mopping (interval
 # 15 min), washed and finished the room on its own (field 2026-12-10).
 MID_WASH_SLACK_MIN = 1.5
+# docs/55: a room the robot stopped in on its own error (trapped, brush jammed)
+# counts as cleaned only when it still covered this much of its reachable floor
+# afterwards — the user resumed it and it finished. Field 2026-12-15: S6 got
+# trapped in the Living room at 21 % and the mop robot was let into it.
+ERROR_COMPLETE_FLOOR_PCT = 80
+# docs/55: a vacuumed room left with less than this share of its reachable
+# floor is not done even without an error code — field 2026-12-16 the S6 got
+# stuck in the Living room, the firmware reported no error, turned home after
+# 7 min at 40 % and stopped on the spot. Dry only: some rooms' mop floor reads
+# low on every pass (Kitchen wet 16 %), so a mop pass is judged by errors only.
+DRY_INCOMPLETE_FLOOR_PCT = 50
 # Snapshots further apart than this do not add to the mopping time (a gap is
 # not evidence of mopping).
 MOP_COUNT_GAP_MAX_MIN = 2.0
@@ -1503,6 +1514,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         self._task_last: dict[str, dict[str, Any]] = {}
         self._prev_state: dict[str, str | None] = {}
         self._task_rooms_done: dict[str, set[str]] = {}
+        # The robot's own errors inside the open task (docs/55):
+        # {duid: [{"code", "room", "at"}]}.
+        self._task_errors: dict[str, list[dict[str, Any]]] = {}
         # Tasks closed but not learned yet: {duid: {"at": closed, "polls": n}}.
         self._harvest_pending: dict[str, dict[str, Any]] = {}
         # Live per-room elapsed cleaning seconds this session (for the debug progress
@@ -2652,6 +2666,8 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     row["start_at"] = it.get("accepted_at") or it.get("sent_at")
                 if it.get("reason"):
                     row["reason"] = it["reason"]
+                if it.get("error"):
+                    row["error"] = it["error"]
                 if it.get("type"):
                     # docs/54 B6: a wait or a zone.
                     row["type"] = it["type"]
@@ -3761,6 +3777,59 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             if prev:
                 self._emit_room_done(device, prev, "left")
 
+    def _note_task_error(self, device: AnyVacDevice) -> None:
+        """The robot stopped on its own error inside a task (docs/55). The room
+        it happened in: the confirmed room, else the room the map puts it in,
+        else the room the job sent (one room per task)."""
+        duid = device.duid
+        room = self._confirmed_room.get(duid) or device.data.get("vacuum_room_name")
+        if not room:
+            sent = sorted(self._task_item.get(duid) or ())
+            room = sent[0] if len(sent) == 1 else None
+        code = device.data.get("vacuum_error") or "error"
+        self.__dict__.setdefault("_task_errors", {}).setdefault(duid, []).append(
+            {"code": code, "room": room, "at": dt_util.utcnow().isoformat()}
+        )
+        _LOGGER.info("AnyVac: %s stopped on an error (%s) in %s", device.name, code, room or "an unknown room")
+
+    def _room_error(self, duid: str, room: str) -> str | None:
+        """The error code the robot hit in `room` in this task, if any. An error
+        whose room is unknown applies to every room of the task."""
+        for err in self.__dict__.get("_task_errors", {}).get(duid) or []:
+            if err.get("room") in (room, None):
+                return str(err.get("code") or "error")
+        return None
+
+    def _floors(self, duid: str, room: str) -> dict[str, int]:
+        """The task's floor coverage of `room` per kind (only kinds measured)."""
+        run = self._runs.get(duid)
+        geo = (self._geo.get(duid) or (None, None, None))[2]
+        out: dict[str, int] = {}
+        if run is not None and geo is not None:
+            for kind in covmod.KINDS:
+                res = run.kind_result(geo, room, kind)
+                if res is not None:
+                    out[kind] = res["floor"]
+        return out
+
+    def _error_incomplete(self, device: AnyVacDevice, room: str) -> str | None:
+        """Why `room` is not finished this task (docs/55), or None:
+        the error code when it hit an error and covered less than
+        `ERROR_COMPLETE_FLOOR_PCT` of its reachable floor afterwards (or there
+        is no geometry to tell); ``stopped_early`` when a vacuum pass (no mop)
+        left it under `DRY_INCOMPLETE_FLOOR_PCT` without any error code."""
+        duid = device.duid
+        floors = self._floors(duid, room)
+        code = self._room_error(duid, room)
+        if code is not None:
+            if floors and max(floors.values()) >= ERROR_COMPLETE_FLOOR_PCT:
+                return None
+            return code
+        dry = floors.get("dry")
+        if dry is not None and "wet" not in floors and dry < DRY_INCOMPLETE_FLOOR_PCT:
+            return "stopped_early"
+        return None
+
     def _emit_room_done(self, device: AnyVacDevice, room: str, reason: str) -> None:
         """Stamp history + fire ``anyvac_room_done`` for `room` — only with real
         cleaning evidence (a room merely driven through must neither release a
@@ -3772,6 +3841,12 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         kinds = self._evidence_kinds(device, room)
         if not kinds:
             _LOGGER.debug("AnyVac: %s left %s without evidence — no room_done", device.name, room)
+            return
+        err = self._error_incomplete(device, room)
+        if err is not None:
+            # docs/55: a room the robot got stuck in (or left mostly undone)
+            # is not done — it must neither stamp history nor release the mop.
+            _LOGGER.info("AnyVac: %s did not finish %s (%s) — no room_done", device.name, room, err)
             return
         fired.add(room)
         self._stamp_room(device, room)
@@ -3809,6 +3884,8 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         state = device.data.get("status_state")
         prev_state = self._prev_state.get(duid)
         self._prev_state[duid] = state
+        if state == "error" and prev_state != "error" and self._task_open.get(duid):
+            self._note_task_error(device)
         mid_wash = self.__dict__.setdefault("_mid_wash", {})
         if cleaning and not was:
             # RUN vs SORTIE (docs/36): a later sortie of the same job (the robot
@@ -3915,6 +3992,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             self._harvest_now(device)
         self._task_open[duid] = True
         self._task_rooms_done[duid] = set()
+        self.__dict__.setdefault("_task_errors", {})[duid] = []
         self._session_start[duid] = dt_util.utcnow()
         self._session_rooms[duid] = set()
         self._session_confirmed[duid] = set()
@@ -3947,6 +4025,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         in_job = duid in self._job_rooms or bool(self._task_item.get(duid))
         event = self._run_event(device)
         event["rooms_result"] = self._task_result(device)
+        errors = list(self.__dict__.get("_task_errors", {}).get(duid) or [])
+        if errors:
+            event["errors"] = errors
         event["battery"] = device.data.get("battery")
         event["water_shortage"] = bool((device.data.get("dock_status") or {}).get("water_shortage_status"))
         self._task_open[duid] = False
@@ -4011,6 +4092,14 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                 "active_min": round((elapsed.get(nm) or 0.0) / 60, 1),
                 "passes": run.passes,
             }
+            err = self._room_error(duid, nm)
+            if err is not None:
+                row["error"] = err
+            why = self._error_incomplete(device, nm) if nm in run.activated else None
+            if why is not None:
+                row["incomplete"] = True
+                if why == "stopped_early":
+                    row["stopped_early"] = True
             for kind in covmod.KINDS:
                 res = run.kind_result(geo, nm, kind) if geo is not None else None
                 if res is not None and res["floor"] >= 5:

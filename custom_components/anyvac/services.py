@@ -64,6 +64,7 @@ import asyncio
 import statistics
 import time
 from collections.abc import Awaitable, Callable
+from datetime import timedelta
 from typing import Any
 
 import numpy as np
@@ -79,7 +80,7 @@ from homeassistant.exceptions import (
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
-from . import livediff, localprobe
+from . import dpsprobe, livediff, localprobe
 from . import reach as reachmod
 from .const import DOMAIN
 from .jobrunner import JobRunner, _active_jobs as _runner_jobs
@@ -111,6 +112,7 @@ SERVICE_DOCK_PUMP = "dock_pump"
 SERVICE_DOCK_SELF_CLEAN = "dock_self_clean"
 SERVICE_DOCK_RESOLVE_ERROR = "dock_resolve_error"
 SERVICE_PROBE_MAP_RATE = "probe_map_rate"
+SERVICE_PROBE_DPS = "probe_dps"
 SERVICE_SNAPSHOT_FLOORPLAN = "snapshot_map_as_floorplan"
 SERVICE_EXPORT_MAP_GUIDE = "export_map_guide"
 SERVICE_DUMP_RAW_MAP = "dump_raw_map"
@@ -148,6 +150,7 @@ ADMIN_SERVICES: frozenset[str] = frozenset(
         SERVICE_EXPORT_MAP_GUIDE,
         SERVICE_DUMP_RAW_MAP,
         SERVICE_PROBE_MAP_RATE,
+        SERVICE_PROBE_DPS,
         SERVICE_DETECT_FIDUCIALS,
         SERVICE_LIST_ASSETS,
         SERVICE_UPLOAD_ASSET,
@@ -184,6 +187,7 @@ ALL_SERVICES = (
     SERVICE_DOCK_SELF_CLEAN,
     SERVICE_DOCK_RESOLVE_ERROR,
     SERVICE_PROBE_MAP_RATE,
+    SERVICE_PROBE_DPS,
     SERVICE_SNAPSHOT_FLOORPLAN,
     SERVICE_EXPORT_MAP_GUIDE,
     SERVICE_DUMP_RAW_MAP,
@@ -670,6 +674,22 @@ PROBE_MAP_RATE_SCHEMA = vol.Schema(
         # docs/48 §4.2 experiment: params sent with get_dynamic_map_diff
         # (local transport only), e.g. [0] or {"nonce": 0}.
         vol.Optional("diff_params"): vol.Any(list, dict, int, str),
+    }
+)
+
+# docs/55 §5: listen to everything one robot pushes for up to 4 h.
+DPS_PROBE_MAX_S = 4 * 3600.0
+DPS_PROBE_TICK_S = 10.0
+
+PROBE_DPS_SCHEMA = vol.Schema(
+    {
+        vol.Optional("entity_id"): str,
+        vol.Optional("duid"): str,
+        vol.Optional("duration_s", default=3600): vol.All(
+            vol.Coerce(float), vol.Range(min=30, max=DPS_PROBE_MAX_S)
+        ),
+        vol.Optional("stop", default=False): bool,
+        vol.Optional("include_rpc", default=False): bool,
     }
 )
 
@@ -1890,6 +1910,77 @@ async def async_restore_job(hass: HomeAssistant, coordinator: Any) -> None:
     await runner.start(restored=True)
 
 
+async def _run_dps_probe(
+    hass: HomeAssistant,
+    probe: dpsprobe.DpsProbe,
+    v1ch: Any,
+    wake: asyncio.Event,
+    *,
+    tick_s: float = DPS_PROBE_TICK_S,
+) -> None:
+    """docs/55 §5: listen to one robot's pushes on both transports until the
+    probe's end or a stop, writing them to the probe's file in batches."""
+
+    def _on(via: str, message: Any) -> None:
+        for rec in probe.on_message(via, message, dt_util.utcnow()):
+            if rec["kind"] in ("notify", "unknown_dps", "other"):
+                _LOGGER.info("AnyVac probe_dps %s (%s): %s", probe.name, via, rec)
+
+    async def _attach_local() -> None:
+        # The library replaces its local channel when it reconnects.
+        local = getattr(v1ch, "_local_channel", None)
+        if local is None or id(local) == probe.local_id:
+            return
+        try:
+            probe.unsubs.append(await local.subscribe(lambda m: _on("local", m)))
+            probe.local_id = id(local)
+        except Exception as err:  # noqa: BLE001 - best effort, retried next tick
+            _LOGGER.debug("AnyVac probe_dps: local subscribe failed: %s", err)
+
+    def _append(lines: list[str]) -> None:
+        os.makedirs(os.path.dirname(probe.path), exist_ok=True)
+        with open(probe.path, "a", encoding="utf-8") as f:
+            for line in lines:
+                f.write(line + "\n")
+
+    async def _flush() -> None:
+        if not probe.pending:
+            return
+        lines, probe.pending = probe.pending, []
+        try:
+            await hass.async_add_executor_job(_append, lines)
+        except OSError as err:
+            _LOGGER.warning("AnyVac probe_dps: could not write %s: %s", probe.path, err)
+
+    probe.started = dt_util.utcnow()
+    mqtt = getattr(v1ch, "_mqtt_channel", None)
+    if mqtt is not None:
+        try:
+            probe.unsubs.append(await mqtt.subscribe(lambda m: _on("cloud", m)))
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("AnyVac probe_dps: cloud subscribe failed: %s", err)
+    await _attach_local()
+    _LOGGER.info("AnyVac probe_dps: listening to %s until %s -> %s", probe.name, probe.until, probe.path)
+    try:
+        while dt_util.utcnow() < probe.until and not wake.is_set():
+            try:
+                await asyncio.wait_for(wake.wait(), tick_s)
+            except TimeoutError:
+                pass
+            await _attach_local()
+            await _flush()
+    finally:
+        for unsub in probe.unsubs:
+            try:
+                unsub()
+            except Exception:  # noqa: BLE001
+                pass
+        probe.unsubs.clear()
+        probe.stopped = dt_util.utcnow()
+        await _flush()
+        _LOGGER.info("AnyVac probe_dps: %s done, %s", probe.name, dict(probe.counts))
+
+
 def _resolve_target_duid(hass: HomeAssistant, call: ServiceCall) -> str:
     duid = call.data.get("duid")
     if not duid and call.data.get("entity_id"):
@@ -2591,6 +2682,54 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
                 await c.async_request_refresh()
 
     probing: set[str] = set()
+    dps_probes: dict[str, tuple[dpsprobe.DpsProbe, asyncio.Event, Any]] = {}
+
+    async def _handle_probe_dps(call: ServiceCall) -> dict[str, Any]:
+        # docs/55 §5: DEBUG/DIAGNOSTIC ONLY. Listens to what one robot pushes
+        # (incl. what python-roborock drops) and writes it to anyvac/debug/.
+        duid = _resolve_target_duid(hass, call)
+        current = dps_probes.get(duid)
+        running = current is not None and not current[2].done()
+        if call.data["stop"]:
+            if current is None:
+                raise HomeAssistantError(f"anyvac.probe_dps: no probe for vacuum '{duid}'")
+            probe, wake, task = current
+            if running:
+                wake.set()
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), 15)
+                except TimeoutError:
+                    pass
+            return probe.summary("stopped" if running else "finished")
+        if running:
+            return current[0].summary("running")
+        rb = next(
+            (c for c in (a.roborock_coordinator_for(duid) for a in _coordinators(hass)) if c is not None),
+            None,
+        )
+        if rb is None:
+            raise HomeAssistantError(f"anyvac.probe_dps: no Roborock device for vacuum '{duid}'")
+        try:
+            v1ch = localprobe.v1_channel_of(rb)
+        except RuntimeError as err:
+            raise HomeAssistantError(f"anyvac.probe_dps: {err}") from err
+        entity = call.data.get("entity_id") or vacuum_entity_for_duid(hass, duid)
+        name = entity.split(".", 1)[-1] if entity else duid
+        now = dt_util.utcnow()
+        filename = dpsprobe.probe_filename(name, dt_util.as_local(now))
+        probe = dpsprobe.DpsProbe(
+            duid, name, hass.config.path(DEBUG_DUMP_DIR, filename),
+            now + timedelta(seconds=call.data["duration_s"]), call.data["include_rpc"],
+        )
+        wake = asyncio.Event()
+        task = hass.async_create_background_task(
+            _run_dps_probe(hass, probe, v1ch, wake), f"anyvac_probe_dps_{duid}"
+        )
+        dps_probes[duid] = (probe, wake, task)
+        await asyncio.sleep(0)
+        out = probe.summary("started")
+        out["file"] = f"{DEBUG_DUMP_DIR}/{filename}"
+        return out
 
     async def _handle_probe_map_rate(call: ServiceCall) -> dict[str, Any]:
         # docs/47 §4: DEBUG/DIAGNOSTIC ONLY. Measures; changes nothing the card
@@ -3314,6 +3453,7 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
         (SERVICE_EXPORT_MAP_GUIDE, _handle_export_map_guide, EXPORT_MAP_GUIDE_SCHEMA, SupportsResponse.ONLY),
         (SERVICE_DUMP_RAW_MAP, _handle_dump_raw_map, DUMP_RAW_MAP_SCHEMA, SupportsResponse.ONLY),
         (SERVICE_PROBE_MAP_RATE, _handle_probe_map_rate, PROBE_MAP_RATE_SCHEMA, SupportsResponse.ONLY),
+        (SERVICE_PROBE_DPS, _handle_probe_dps, PROBE_DPS_SCHEMA, SupportsResponse.ONLY),
         (SERVICE_SNAP_WALL_CORNER, _handle_snap_wall_corner, SNAP_WALL_CORNER_SCHEMA, SupportsResponse.ONLY),
         (SERVICE_DETECT_FIDUCIALS, _handle_detect_fiducials, DETECT_FIDUCIALS_SCHEMA, SupportsResponse.ONLY),
         (SERVICE_LIST_ASSETS, _handle_list_assets, LIST_ASSETS_SCHEMA, SupportsResponse.ONLY),

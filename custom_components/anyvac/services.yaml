@@ -1423,6 +1423,49 @@ dump_raw_map:
       selector:
         text:
 
+probe_dps:
+  name: Probe pushed messages (debug)
+  description: >-
+    DEBUG/DIAGNOSTIC ONLY (docs/55 §5). Listens to everything one vacuum
+    pushes over the local connection and the Roborock cloud for a while,
+    including messages python-roborock drops (legacy JSON-RPC events in data
+    point 102), and writes them to anyvac/debug/ in the config folder as JSON
+    lines. Answers to requests are only counted. Returns at once; call again
+    to read the state, with stop to end it early.
+  fields:
+    entity_id:
+      name: Vacuum
+      description: Vacuum to listen to. Omit if `duid` is given instead.
+      selector:
+        entity:
+          domain: vacuum
+    duid:
+      name: Vacuum (duid)
+      description: Roborock device id, as an alternative to `entity_id`.
+      selector:
+        text:
+    duration_s:
+      name: Duration
+      description: How long to listen, in seconds (30–14400).
+      default: 3600
+      selector:
+        number:
+          min: 30
+          max: 14400
+          unit_of_measurement: s
+    stop:
+      name: Stop
+      description: End a running probe now and return what it caught.
+      default: false
+      selector:
+        boolean:
+    include_rpc:
+      name: Include answers
+      description: Also write answers to requests (the 30 s status polls) to the file.
+      default: false
+      selector:
+        boolean:
+
 probe_map_rate:
   name: Probe map refresh rate (debug)
   description: >-

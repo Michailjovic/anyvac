@@ -230,16 +230,44 @@ class JobRunner:
         return next((it for it in q["items"] if it["state"] in ("sent", "active")), None)
 
     def _gate_open(self, it: dict[str, Any]) -> bool:
-        """A wet item waits for the dry pass of its room(s) (docs/52 §3.1.4)."""
+        """A wet item waits for the dry pass of its room(s) (docs/52 §3.1.4).
+
+        A dry pass that did not end done (blocked: robot error, could not reach
+        the room, not accepted) keeps the gate shut — the mop must not follow a
+        vacuum that never finished (docs/55, field 2026-12-15). Only a dry pass
+        the user removed releases it."""
         if it.get("kind") != "wet":
             return True
+        return not self._dry_holding(it)
+
+    def _dry_holding(self, it: dict[str, Any]) -> list[dict[str, Any]]:
+        """The dry items keeping the wet item `it` waiting."""
+        held: list[dict[str, Any]] = []
         for room in it.get("rooms") or []:
             if room in self.dry_rooms_done:
                 continue
             for other in self.items():
-                if other.get("kind") == "dry" and room in (other.get("rooms") or []) and other["state"] not in FINAL:
-                    return False
-        return True
+                if (other.get("kind") == "dry" and other.get("type") != "zone"
+                        and room in (other.get("rooms") or [])
+                        and other["state"] not in ("done", "removed")):
+                    held.append(other)
+        return held
+
+    def _block_orphan_wet(self) -> None:
+        """A wet item whose dry pass failed would wait forever: it is blocked
+        too, as "dry pass failed", so the job can end and the card offers Retry
+        (docs/55)."""
+        for q in self.queues.values():
+            for it in q["items"]:
+                if it["state"] != "queued" or it.get("kind") != "wet" or it.get("type"):
+                    continue
+                held = self._dry_holding(it)
+                if held and all(o["state"] == "blocked" for o in held):
+                    it["state"] = "blocked"
+                    it["reason"] = "dry pass failed"
+                    it["done_at"] = _iso(dt_util.utcnow())
+                    self._warn(f"{q['vacuum']}: {', '.join(it.get('rooms') or [])} — mopping held, the vacuuming did not finish")
+                    _LOGGER.info("AnyVac job %s: %s %s held, its dry pass failed", self.job_id, q["vacuum"], it.get("rooms"))
 
     def _occupied(self, q: dict[str, Any]) -> set[str]:
         """Rooms another robot was sent to or is cleaning (docs/53 P4: two
@@ -406,6 +434,7 @@ class JobRunner:
                 q["phase"] = wait
                 continue
             await self._send(q, nxt, dd)
+        self._block_orphan_wet()
         self._watch_settings()
         self._watch_waits()
         self._watch_rules()
@@ -968,14 +997,31 @@ class JobRunner:
             # The zone ended with the task; what the rooms around it got is
             # no measure of a zone (docs/54 B6).
             rows = list(data.get("rooms_result") or [])
-        cleaned = [r for r in rows if r.get("cleaned")] or ([True] if it.get("type") == "zone" else [])
+        # docs/55: a room the robot got stuck in and did not finish afterwards
+        # is not cleaned, whatever the coverage evidence says.
+        failed = [r for r in rows if r.get("incomplete")]
+        cleaned = [r for r in rows if r.get("cleaned") and not r.get("incomplete")] or (
+            [True] if it.get("type") == "zone" and not failed else [])
         now = dt_util.utcnow()
         it["result"] = rows
         it["done_at"] = _iso(now)
-        if cleaned:
+        if it.get("kind") == "dry" and it.get("type") != "zone":
+            self.dry_rooms_done.update(r["room"] for r in cleaned if isinstance(r, dict))
+            self.dry_rooms_done.difference_update(r["room"] for r in failed)
+        if cleaned and not failed:
             it["state"] = "done"
-            if it.get("kind") == "dry" and it.get("type") != "zone":
-                self.dry_rooms_done.update(r["room"] for r in cleaned)
+        elif failed:
+            it["state"] = "blocked"
+            names = ", ".join(r["room"] for r in failed)
+            code = next((r.get("error") for r in failed if r.get("error")), None)
+            if code:
+                it["reason"] = "error"
+                it["error"] = code
+                self._warn(f"{q['vacuum']}: {names} — stopped on an error ({code})")
+            else:
+                # No error code, but the room was left mostly undone (docs/55).
+                it["reason"] = "stopped early"
+                self._warn(f"{q['vacuum']}: {names} — left the room unfinished")
         else:
             it["state"] = "blocked"
             if data.get("water_shortage"):
@@ -1309,7 +1355,11 @@ class JobRunner:
             for it in q["items"]:
                 if room not in (it.get("rooms") or []) or (kind and it.get("kind") != kind):
                     continue
-                if it["state"] == "queued":
+                if it["state"] == "blocked":
+                    # docs/55: a failed dry pass the user gives up on.
+                    it["state"] = "removed"
+                    changed.append(it["id"])
+                elif it["state"] == "queued":
                     if it.get("batch") and len(it["rooms"]) > 1:
                         pairs = [(r, s) for r, s in zip(it["rooms"], it["segments"]) if r != room]
                         it["rooms"] = [r for r, _ in pairs]
@@ -1329,6 +1379,9 @@ class JobRunner:
                         coord.set_task_item(q["duid"], None)
                     self.hass.async_create_task(self._pause(q))
                     changed.append(it["id"])
+        if kind == "dry":
+            # Vacuuming skipped on purpose: the mop may go (docs/55).
+            changed += self._requeue_held_wet(room)
         self._after_edit()
         return changed
 
@@ -1494,9 +1547,13 @@ class JobRunner:
             for it in q["items"]:
                 if it["id"] not in ids:
                     continue
-                if it["state"] == "queued":
+                if it["state"] in ("queued", "blocked"):
+                    was_blocked = it["state"] == "blocked"
                     it["state"] = "removed"
                     removed.append(it["id"])
+                    if was_blocked and it.get("kind") == "dry":
+                        for room in it.get("rooms") or []:
+                            removed += self._requeue_held_wet(room)
                 elif it.get("type") == "wait" and it["state"] == "active":
                     self._end_wait_item(q, it, "user")
                     removed.append(it["id"])
@@ -1631,19 +1688,45 @@ class JobRunner:
         """A blocked room goes back into its queue where it was (the card's
         Retry, docs/52 §5 item 3) — e.g. after the user filled the tank."""
         changed: list[str] = []
+        # docs/55: Retry on a mop held by a failed dry pass retries that dry
+        # pass too — vacuum first, then mop.
+        held = any(
+            it["state"] == "blocked" and it.get("reason") == "dry pass failed"
+            and room in (it.get("rooms") or [])
+            for it in self.items()
+        ) if kind == "wet" else False
         for q in self.queues.values():
             for it in q["items"]:
-                if it["state"] == "blocked" and room in (it.get("rooms") or []) and (not kind or it.get("kind") == kind):
+                match_kind = not kind or it.get("kind") == kind or (held and it.get("kind") == "dry")
+                if it["state"] == "blocked" and room in (it.get("rooms") or []) and match_kind:
                     it["state"] = "queued"
                     it.pop("reason", None)
                     it.pop("done_at", None)
                     for k in ("sent_at", "accepted_at", "sent_from_dock", "baseline", "overrun_at", "overrun_est"):
                         it.pop(k, None)
                     it["attempts"] = 0
+                    it.pop("error", None)
                     changed.append(it["id"])
+        if kind == "dry":
+            # The mop waits for the vacuum again (docs/55).
+            changed += self._requeue_held_wet(room)
         if changed:
             self._after_edit()
         return changed
+
+    def _requeue_held_wet(self, room: str) -> list[str]:
+        """Wet items blocked as "dry pass failed" in `room` go back to their
+        queue: the dry pass is retried or the user removed it (docs/55)."""
+        out: list[str] = []
+        for q in self.queues.values():
+            for it in q["items"]:
+                if (it["state"] == "blocked" and it.get("reason") == "dry pass failed"
+                        and room in (it.get("rooms") or [])):
+                    it["state"] = "queued"
+                    it.pop("reason", None)
+                    it.pop("done_at", None)
+                    out.append(it["id"])
+        return out
 
     def move(self, room: str, kind: str, index: int) -> bool:
         """Manual order (docs/53 P2): the planner never moves it back."""
