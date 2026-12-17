@@ -89,6 +89,7 @@ from . import roles as rolesmod
 from . import zones as zonesmod
 from .jobrunner import ZONE_MIN_PER_M2
 from .planner import CleanPlanner, duid_for_entity, vacuum_entity_for_duid
+from .station import wet_block
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2320,7 +2321,26 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
             batch=call.data.get("batch"),
         )
         plan["skipped"] = skipped
+        # docs/57 §12 (1.81.0): a mop robot that cannot mop right now (no
+        # water, no mop, dock tank) — its wet rooms will wait for it.
+        plan["station"] = _station_blocks(items)
         return items, plan, planner, settings
+
+    def _station_blocks(items: list[dict[str, Any]]) -> dict[str, str]:
+        """{vacuum entity: reason} for robots given wet work that cannot mop now."""
+        out: dict[str, str] = {}
+        for it in items:
+            if it.get("kind") != "wet" or not it.get("duid"):
+                continue
+            for coord in _coordinators(hass):
+                dev = (getattr(coord, "data", None) or {}).get(it["duid"])
+                if dev is None:
+                    continue
+                reason = wet_block(getattr(dev, "data", None) or {})
+                if reason:
+                    out[str(it.get("vacuum") or it["duid"])] = reason
+                break
+        return out
 
     async def _handle_clean(call: ServiceCall) -> None:
         items, plan, planner, settings = await _build(call)

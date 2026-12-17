@@ -87,15 +87,17 @@ def make_record(
     kinds: list[str],
     map_index: Any,
     at: str,
+    min_floor: float = REACH_MIN_FLOOR,
 ) -> dict[str, Any] | None:
     """A room's new record, or None when the clean did not sweep enough of the
-    room's reachable floor to replace whatever is stored (`REACH_MIN_FLOOR`)."""
+    room's reachable floor to replace whatever is stored (`REACH_MIN_FLOOR`,
+    1.80.2: of the robot's usual coverage — `min_floor`, docs/55 §9)."""
     cells = set(cells)
     reach = set(reach)
     if not cells or not reach:
         return None
     floor = len(cells & reach) / len(reach)
-    if floor < REACH_MIN_FLOOR:
+    if floor < min_floor:
         return None
     packed = encode_cells(cells)
     if packed is None:

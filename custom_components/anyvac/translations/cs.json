@@ -19,6 +19,9 @@
           "live_position_local": "Živá poloha z lokálního spojení",
           "live_position_cloud": "Rychlejší živá mapa přes cloud při otevřené kartě",
           "live_position_cloud_interval": "Interval živé mapy z cloudu",
+          "error_notify": "Upozorňovat na chyby robota",
+          "error_notify_target": "Služba pro upozornění",
+          "error_settle_s": "Chyba musí trvat",
           "error_recorder": "Záznamník chyb (DEV)"
         },
         "data_description": {
@@ -26,6 +29,9 @@
           "live_position_local": "Během úklidu se vysavače každých pár sekund ptá přes lokální spojení na polohu a nejnovější část stopy, takže se mapa hýbe i mezi 30sekundovými aktualizacemi oficiální integrace. Nepoužívá cloud. Vypni, pokud se vysavač s tím chová špatně.",
           "live_position_cloud": "Pro vysavače bez lokální živé polohy (starší firmware nebo bez lokálního spojení): když některý uklízí a je otevřená karta AnyVac, která ho zobrazuje, stahuje se jeho mapa z cloudu Roborocku po několika sekundách, takže se robot pohybuje i mezi 30sekundovými aktualizacemi oficiální integrace. Bez otevřené karty se nestahuje nic. Při 10 s zhruba 1–2 MB za minutu na uklízející vysavač (podle velikosti mapy modelu).",
           "live_position_cloud_interval": "Sekundy mezi stažením mapy z cloudu (5–30). Kratší je plynulejší a posílá přes cloud Roborocku víc dat.",
+          "error_notify": "Pošle upozornění, když vysavač hlásí chybu, s místností, ve které podle mapy je. Událost anyvac_robot_error se vyvolá vždy, pro vlastní automatizace.",
+          "error_notify_target": "Akce notify, např. notify.mobile_app_telefon. Prázdné = upozornění v Home Assistantu, které zmizí, až chyba pomine.",
+          "error_settle_s": "Kolik sekund musí chyba trvat, než se vyvolá událost a odejde upozornění (0–300). Odfiltruje krátké záblesky, např. chybu nabíjení při dokování.",
           "error_recorder": "Experimentální. Drží posledních pár minut toho, co každý vysavač Roborock posílá, a když se zastaví uprostřed nedokončené práce (pauza, chyba nebo nečinnost hned po úklidu či cestou domů), uloží to jako incident s místností a stavem robota v tu chvíli. Drží jen posledních 10 incidentů. Čtou se přes anyvac.get_incidents; senzor mapy ukazuje poslední jako last_incident a při vzniku se vyvolá událost anyvac_incident."
         },
         "sections": {

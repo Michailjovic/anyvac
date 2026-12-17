@@ -155,8 +155,8 @@ as unrecorded by the integration, so they stay out of your recorder database aut
 
 ## Notifications
 
-AnyVac never writes notification text itself — it exposes **data + events**, and you write the
-message (in any language) when you create an automation. Building blocks:
+AnyVac exposes **data + events**, and you write the message (in any language) when you create an
+automation. The one exception is the optional robot-error notification (1.82.0, below). Building blocks:
 
 **Per-room timestamp sensors** (on the *AnyVac Rooms* device): `sensor.<room>_last_dry` and
 `sensor.<room>_last_wet` (`device_class: timestamp`), keyed by room name across all vacuums. Use them
@@ -170,6 +170,7 @@ for "overdue" logic (`now() - states(sensor) > N days`).
 | `anyvac_clean_finished` | `{ vacuum, duid, clean_type, clean_type_source, kinds, rooms_kinds, rooms, duration_min }` — once per OUTING |
 | `anyvac_run_finished` | the same payload, plus `calibrated` (per room and kind: `before`/`after` estimate) — once per RUN, when the whole job is done and its calibration/coverage has been written |
 | `anyvac_room_overrun` | `{ job_id, vacuum, entity_id, duid, room, rooms, kind, est_min, elapsed_min, started_at }` — a room of an AnyVac job takes clearly longer than learned (max(1.5 × estimate, estimate + 3 min), only while the robot actually cleans, only with a learned estimate); once per room. Bundled blueprint "AnyVac — Room running long" (docs/54 B2) |
+| `anyvac_robot_error` | `{ vacuum, name, duid, code, text, room, task_rooms, at }` — a vacuum reports an error (`code` = Roborock error name, `text` its words); `room` is where the robot is according to the map, not the Home Assistant area of its device. Once per error, after it has lasted the "Error must last" time (default 30 s, filters the dock's short charging-error blips). An error already present when Home Assistant starts does not fire. Bundled blueprint "AnyVac — Robot error with room" (1.82.0) |
 | `anyvac_room_rule` | `{ job_id, room, entity_id, state, action, active, items }` — a room rule took hold of a room of the running job (`active: true`, its items held) or let go of it (`active: false`, items back in the queue) (docs/54 B1) |
 | `anyvac_room_done` | `{ vacuum, duid, room, reason, kind, kinds }` — fired when a vacuum has truly left a room it was cleaning (`reason: "left"`, debounced over 2 polls) or on return-to-dock (`reason: "docked"`). The orchestrator's per-room "wet follows dry" signal. |
 
@@ -190,15 +191,20 @@ All events are fired **server-side** on the vacuum's cleaning transitions, so no
 them fire reliably whether or not the AnyVac card (or any dashboard) is open. `rooms` is the set of
 rooms actually visited during the run; `duration_min` is the measured run length in minutes.
 
-**Errors:** use the existing Roborock `sensor.<vacuum>_vacuum_error`.
+**Errors:** `anyvac_robot_error` (above). Optionally the integration sends the notification itself —
+options *Notify about robot errors*, *Notification service* (a `notify.*` action; empty = a
+notification in Home Assistant that disappears once the error clears) and *Error must last* (0–300 s).
 
-**Auto-installed blueprints.** On first setup AnyVac copies three automation blueprints into
+**Auto-installed blueprints.** On first setup AnyVac copies its automation blueprints into
 `config/blueprints/automation/anyvac/`:
 
 - *AnyVac — Room overdue* — pick a room timestamp sensor + threshold days + notify service + message.
 - *AnyVac — Clean finished* — fires on `anyvac_clean_finished`; message can use `{{ vacuum }}`,
   `{{ clean_type }}`, `{{ clean_label }}` (`dry and wet` for `both`), `{{ rooms }}`.
-- *AnyVac — Vacuum error* — pick the error sensor + notify service + message (`{{ error }}`).
+- *AnyVac — Robot error with room* — fires on `anyvac_robot_error`; message can use `{{ name }}`,
+  `{{ code }}`, `{{ text }}`, `{{ room }}` (1.82.0).
+- *AnyVac — Vacuum error* — the older one: pick the error sensor + notify service + message
+  (`{{ error }}`); it has no room.
 
 Create an automation from one (Settings → Automations → Blueprints), choose your notify service and
 write your own message. Existing (edited) blueprints are never overwritten.

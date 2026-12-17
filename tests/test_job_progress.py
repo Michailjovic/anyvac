@@ -205,3 +205,41 @@ def test_wait_and_zone_rows(monkeypatch) -> None:
     assert jp["open_wait"] is False
     wait.update(wait_min=None, wait_until=None, until={"entity_id": "input_boolean.dinner", "state": "off"}, est_min=0.0)
     assert c.job_progress["open_wait"] is True
+
+
+def test_held_mop_has_no_time_and_the_finish_is_not_before(monkeypatch) -> None:
+    """docs/55 §8 (1.80.1, field 2026-12-17): a mop held by a failed dry pass
+    has no time; the finish leaves it out ("not before")."""
+    c = _coord(monkeypatch, _Clock(T0))
+    c.set_job_state(_state(_queues(
+        [_it("a", "Living", "dry", "blocked", 40, reason="stopped early"), _it("b", "Hall", "dry", "queued", 6)],
+        [_it("c", "Living", "wet", "queued", 20, held="dry_failed")],
+    )))
+    jp = c.job_progress
+    assert jp["eta_min_left"] == pytest.approx(6) and jp["open_wait"] is True
+    held = jp["queues"]["vacuum.s8"]["items"][0]
+    assert held["held"] == "dry_failed" and held["start_at"] is None and held["finish_at"] is None
+
+
+def test_only_held_work_left_has_no_finish_time(monkeypatch) -> None:
+    c = _coord(monkeypatch, _Clock(T0))
+    c.set_job_state(_state(_queues(
+        [_it("a", "Living", "dry", "blocked", 40, reason="stopped early")],
+        [_it("c", "Living", "wet", "queued", 20, held="dry_failed")],
+    )))
+    jp = c.job_progress
+    assert jp["finish_at"] is None and jp["eta_min_left"] is None and jp["active"] is True
+
+
+def test_mop_held_by_the_station_says_why(monkeypatch) -> None:
+    """docs/57 §12 (1.81.0): a mop waiting for its water / dock tank carries
+    `held_reason` and has no time, like a mop held by a failed dry pass."""
+    c = _coord(monkeypatch, _Clock(T0))
+    c.set_job_state(_state(_queues(
+        [_it("a", "Hall", "dry", "queued", 6)],
+        [_it("c", "Living", "wet", "queued", 20, held="station", held_reason="clean_water_empty")],
+    )))
+    jp = c.job_progress
+    row = jp["queues"]["vacuum.s8"]["items"][0]
+    assert row["held"] == "station" and row["held_reason"] == "clean_water_empty"
+    assert row["start_at"] is None and jp["open_wait"] is True

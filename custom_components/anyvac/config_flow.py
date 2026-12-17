@@ -37,7 +37,12 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
+    DEFAULT_ERROR_NOTIFY,
+    DEFAULT_ERROR_NOTIFY_TARGET,
     DEFAULT_ERROR_RECORDER,
+    DEFAULT_ERROR_SETTLE,
+    ERROR_SETTLE_MAX,
+    ERROR_SETTLE_MIN,
     DEFAULT_EXPOSE_LEGACY_MM,
     DEFAULT_LIVE_CLOUD,
     DEFAULT_LIVE_CLOUD_INTERVAL,
@@ -45,7 +50,10 @@ from .const import (
     DOMAIN,
     LIVE_CLOUD_INTERVAL_MAX,
     LIVE_CLOUD_INTERVAL_MIN,
+    OPT_ERROR_NOTIFY,
+    OPT_ERROR_NOTIFY_TARGET,
     OPT_ERROR_RECORDER,
+    OPT_ERROR_SETTLE,
     OPT_EXPOSE_LEGACY_MM,
     OPT_LIVE_CLOUD,
     OPT_LIVE_CLOUD_INTERVAL,
@@ -166,6 +174,28 @@ class AnyVacOptionsFlow(OptionsFlow):
                             step=1,
                             unit_of_measurement="s",
                             mode=NumberSelectorMode.SLIDER,
+                        )
+                    ),
+                    vol.Optional(
+                        OPT_ERROR_NOTIFY,
+                        default=self.config_entry.options.get(OPT_ERROR_NOTIFY, DEFAULT_ERROR_NOTIFY),
+                    ): bool,
+                    vol.Optional(
+                        OPT_ERROR_NOTIFY_TARGET,
+                        default=self.config_entry.options.get(
+                            OPT_ERROR_NOTIFY_TARGET, DEFAULT_ERROR_NOTIFY_TARGET
+                        ),
+                    ): str,
+                    vol.Optional(
+                        OPT_ERROR_SETTLE,
+                        default=self.config_entry.options.get(OPT_ERROR_SETTLE, DEFAULT_ERROR_SETTLE),
+                    ): NumberSelector(
+                        NumberSelectorConfig(
+                            min=ERROR_SETTLE_MIN,
+                            max=ERROR_SETTLE_MAX,
+                            step=5,
+                            unit_of_measurement="s",
+                            mode=NumberSelectorMode.BOX,
                         )
                     ),
                     vol.Optional(

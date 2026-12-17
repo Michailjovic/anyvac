@@ -33,6 +33,7 @@ from homeassistant.helpers.event import async_call_later, async_track_state_chan
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
+from .station import text as station_text, wet_block
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -278,9 +279,9 @@ class JobRunner:
                 if held and all(o["state"] == "blocked" for o in held):
                     if it.get("held") != "dry_failed":
                         it["held"] = "dry_failed"
-                        self._warn(f"{q['vacuum']}: {', '.join(it.get('rooms') or [])} — mopping waits, the vacuuming did not finish")
+                        self._warn(f"{q['vacuum']}: {', '.join(it.get('rooms') or [])} — mopping waits, the vacuuming did not finish", it)
                         _LOGGER.info("AnyVac job %s: %s %s waits, its dry pass failed", self.job_id, q["vacuum"], it.get("rooms"))
-                elif it.get("held"):
+                elif it.get("held") == "dry_failed":
                     it.pop("held", None)
 
     def _occupied(self, q: dict[str, Any]) -> set[str]:
@@ -300,10 +301,37 @@ class JobRunner:
 
     def _next_ready(self, q: dict[str, Any]) -> dict[str, Any] | None:
         busy = self._occupied(q)
+        # docs/57 §12 (1.81.0): no water / no mop / dock tank problem — the
+        # robot's wet items wait, its dry items go on.
+        no_mop = wet_block(self._device(q["duid"])) is not None
         for it in q["items"]:
+            if no_mop and it.get("kind") == "wet":
+                continue
             if it["state"] == "queued" and self._gate_open(it) and not busy & set(it.get("rooms") or []):
                 return it
         return None
+
+    def _hold_station(self) -> None:
+        """Mark wet items waiting for the robot's water / mop / dock tanks
+        (`held: "station"`, `held_reason`) and release them once it clears
+        (docs/57 §12, 1.81.0). The item then simply goes — nothing to retry.
+        A mop held by a failed dry pass stays `dry_failed` (that comes first)."""
+        for q in self.queues.values():
+            reason = wet_block(self._device(q["duid"]))
+            for it in q["items"]:
+                if it.get("kind") != "wet" or it["state"] != "queued" or it.get("held") == "dry_failed":
+                    continue
+                if reason:
+                    if it.get("held") != "station" or it.get("held_reason") != reason:
+                        it["held"] = "station"
+                        it["held_reason"] = reason
+                        what = ", ".join(it.get("rooms") or []) or "zone"
+                        self._warn(f"{q['vacuum']}: {what} — mopping waits, {station_text(reason)}", it)
+                        _LOGGER.info("AnyVac job %s: %s %s waits — %s", self.job_id, q["vacuum"], it.get("rooms"), reason)
+                elif it.get("held") == "station":
+                    it.pop("held", None)
+                    it.pop("held_reason", None)
+                    _LOGGER.info("AnyVac job %s: %s %s goes on — the station is fine again", self.job_id, q["vacuum"], it.get("rooms"))
 
     def _device_name(self, duid: str) -> str | None:
         for coord in _coordinators(self.hass):
@@ -435,6 +463,12 @@ class JobRunner:
                 self._replan(q)
             nxt = self._next_ready(q)
             if nxt is None:
+                if wet_block(dd) and any(
+                    it.get("kind") == "wet" and it["state"] == "queued" for it in q["items"]
+                ):
+                    # Washing the mop with no water would only fail at the dock.
+                    q["phase"] = "station"
+                    continue
                 q["phase"] = "waiting_gate"
                 await self._maybe_prewash(q, dd)
                 continue
@@ -449,6 +483,8 @@ class JobRunner:
                 continue
             await self._send(q, nxt, dd)
         self._hold_orphan_wet()
+        self._hold_station()
+        self._clear_resolved_warnings()
         self._watch_settings()
         self._watch_waits()
         self._watch_rules()
@@ -551,6 +587,10 @@ class JobRunner:
         # item, so it sat blind through the whole firmware reset window.
         prev = it["state"]
         self._guard_hits.pop(it["id"], None)
+        if it.get("held") == "station":
+            # docs/57 §12: the station was fine again in this very step.
+            it.pop("held", None)
+            it.pop("held_reason", None)
         it["state"] = "sent"
         it["sent_at"] = _iso(dt_util.utcnow())
         it["sent_from_dock"] = from_dock
@@ -967,11 +1007,34 @@ class JobRunner:
         self._save()
         return changed
 
-    def _warn(self, text: str) -> None:
+    def _warn(self, text: str, it: dict[str, Any] | None = None) -> None:
+        """A job warning; tied to `it`, it goes away once that item is fine
+        again (`_clear_resolved_warnings`)."""
         if text not in self.warnings:
             self.warnings.append(text)
+        if it is not None and text not in it.setdefault("warnings", []):
+            it["warnings"].append(text)
         for coord in _coordinators(self.hass):
             coord.add_job_warning(text)
+
+    def _clear_resolved_warnings(self) -> None:
+        """docs/55 §8 (1.80.1, field 2026-12-17): "left the room unfinished" and
+        "mopping waits" stayed after the room was finished from the app and
+        the mop went. An item's warnings go once it is neither blocked nor
+        held (done, queued again, removed)."""
+        for it in self.items():
+            texts = it.get("warnings")
+            if not texts or it["state"] == "blocked" or it.get("held"):
+                continue
+            it.pop("warnings", None)
+            for text in texts:
+                if any(text in (o.get("warnings") or []) for o in self.items()):
+                    continue  # another item still has the same problem
+                if text in self.warnings:
+                    self.warnings.remove(text)
+                for coord in _coordinators(self.hass):
+                    if hasattr(coord, "remove_job_warning"):
+                        coord.remove_job_warning(text)
 
     # -- events ----------------------------------------------------------------------------
 
@@ -1031,15 +1094,15 @@ class JobRunner:
             if code:
                 it["reason"] = "error"
                 it["error"] = code
-                self._warn(f"{q['vacuum']}: {names} — stopped on an error ({code})")
+                self._warn(f"{q['vacuum']}: {names} — stopped on an error ({code})", it)
             elif any(r.get("interrupted") for r in failed):
                 # The task ended from a pause / stop (docs/55 §6).
                 it["reason"] = "interrupted"
-                self._warn(f"{q['vacuum']}: {names} — interrupted before the room was done")
+                self._warn(f"{q['vacuum']}: {names} — interrupted before the room was done", it)
             else:
                 # No error code, but the room was left mostly undone (docs/55).
                 it["reason"] = "stopped early"
-                self._warn(f"{q['vacuum']}: {names} — left the room unfinished")
+                self._warn(f"{q['vacuum']}: {names} — left the room unfinished", it)
         else:
             it["state"] = "blocked"
             if data.get("water_shortage"):
@@ -1048,7 +1111,7 @@ class JobRunner:
                 it["reason"] = "error"
             else:
                 it["reason"] = "could not reach the room"
-            self._warn(f"{q['vacuum']}: {', '.join(it['rooms'])} — {it['reason']}")
+            self._warn(f"{q['vacuum']}: {', '.join(it['rooms'])} — {it['reason']}", it)
         if it.get("kind") == "wet":
             self._count_mopping(q, sum(float(r.get("active_min") or 0) for r in rows))
         q["last_kind"] = it.get("kind")

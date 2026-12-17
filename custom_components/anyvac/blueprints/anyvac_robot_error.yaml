@@ -1,0 +1,57 @@
+blueprint:
+  name: AnyVac — Robot error with room
+  description: >
+    Notify when a vacuum reports an error, with the room it is in according to
+    the map (not the Home Assistant area of the vacuum's device). Fires on the
+    anyvac_robot_error event, once per error, after it has lasted the time set
+    in the AnyVac options (30 s by default). You can use {{ vacuum }},
+    {{ name }}, {{ code }}, {{ text }} and {{ room }} in the message.
+  domain: automation
+  input:
+    notify_service:
+      name: Notify service
+      description: e.g. notify.mobile_app_phone or persistent_notification.create
+      default: persistent_notification.create
+      selector:
+        text:
+    vacuum_filter:
+      name: Only this vacuum (optional)
+      description: Leave empty for all vacuums. Otherwise the vacuum name, entity id or duid.
+      default: ""
+      selector:
+        text:
+    title:
+      name: Title
+      default: "{{ name }} – error"
+      selector:
+        text:
+    message:
+      name: Message
+      description: "Available: {{ vacuum }}, {{ name }}, {{ code }}, {{ text }}, {{ room }}."
+      default: "{{ text | capitalize }}{{ ' (' ~ room ~ ')' if room else '' }}"
+      selector:
+        text:
+          multiline: true
+mode: parallel
+variables:
+  vacuum_filter: !input vacuum_filter
+trigger:
+  - platform: event
+    event_type: anyvac_robot_error
+condition:
+  - condition: template
+    value_template: >
+      {{ vacuum_filter == '' or trigger.event.data.name == vacuum_filter
+         or trigger.event.data.vacuum == vacuum_filter
+         or trigger.event.data.duid == vacuum_filter }}
+action:
+  - variables:
+      vacuum: "{{ trigger.event.data.vacuum }}"
+      name: "{{ trigger.event.data.name }}"
+      code: "{{ trigger.event.data.code }}"
+      text: "{{ trigger.event.data.text }}"
+      room: "{{ trigger.event.data.room }}"
+  - service: !input notify_service
+    data:
+      title: !input title
+      message: !input message

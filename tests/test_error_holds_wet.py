@@ -318,6 +318,8 @@ async def test_room_finished_from_the_app_after_the_block_lets_the_mop_go(monkey
     assert dry["state"] == "done" and "error" not in dry
     assert "held" not in wet
     assert rig.hass.services.sent(S8) == [[16]]
+    # 1.80.1 (field 2026-12-17): the warnings of the resolved problem go too.
+    assert runner.warnings == []
 
 
 @pytest.mark.asyncio
@@ -351,3 +353,23 @@ def test_saved_job_with_a_blocked_mop_is_held_instead(monkeypatch) -> None:
     wet.update(state="blocked", reason="dry pass failed", done_at="x")
     runner._hold_orphan_wet()
     assert wet["state"] == "queued" and wet["held"] == "dry_failed" and "reason" not in wet
+
+
+@pytest.mark.asyncio
+async def test_warning_stays_while_the_mop_waits(monkeypatch) -> None:
+    rig = Rig(monkeypatch)
+    s6 = rig.add("s6", S6)
+    rig.add("s8", S8, wet=True)
+    runner = await _job(rig, [item("s6", S6, "dry", "Living room", 18),
+                              item("s8", S8, "wet", "Living room", 16)])
+    s6.data.update(status_state="idle")
+    rig.hass.bus.async_fire("anyvac_clean_finished", {"duid": "s6", "vacuum": S6, **_trapped(rig, s6, "Living room")})
+    await rig.drain()
+    await rig.dock(s6)
+    assert any("mopping waits" in w for w in runner.warnings)
+    assert any("stopped on an error" in w for w in runner.warnings)
+    # Retry: the dry pass is queued again — both problems are being dealt with.
+    runner.retry("Living room", "dry")
+    runner._hold_orphan_wet()
+    runner._clear_resolved_warnings()
+    assert runner.warnings == []

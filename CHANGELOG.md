@@ -6,6 +6,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.83.0] - 2026-12-17
+
+Pairs with card 1.83.0. docs/57 §12 (idea from glow-vacuum-map,
+ha-vacuum-map and Tasshack/dreame-vacuum).
+
+- **Camera obstacles on the map.** The map sensor publishes what the robot's
+  camera saw (S7 MaxV, S8 …): `obstacles` (mm), `obstacles_px` (v2) and
+  `obstacles_home_px` (v3), each `{x, y, type, label, confidence, photo}` —
+  `label` is the map parser's name for Roborock's obstacle code (cable,
+  shoes, pet waste …, None when unknown). Obstacles the user marked as
+  ignored in the app stay out; one record per spot; at most 60. Unrecorded,
+  like the other map attributes. Photos are not fetched (later).
+
+## [1.82.0] - 2026-12-17
+
+Pairs with card 1.81.0 (card unchanged). docs/57 §11.3, §12 (idea from
+Tasshack/dreame-vacuum).
+
+- **New event `anyvac_robot_error`** `{vacuum, name, duid, code, text, room,
+  task_rooms, at}` — once per new robot error, with the room the robot is in
+  according to the map (the confirmed room of its task, else the map's
+  `vacuum_room_name`). Field 2026-12-17: a home automation said S6 was stuck
+  "in the kitchen" while it stood in the living room — it took the HA area
+  of the vacuum's device. The error code is read on every Roborock status
+  push (the AnyVac poll as a fallback); the event fires after the error has
+  lasted the new option *Error must last* (default 30 s, filters the dock's
+  1–2 s `charging_error` blips). An error already there when HA starts does
+  not fire.
+- **Optional notification from the integration** (new options, off by
+  default): *Notify about robot errors* and *Notification service* (a
+  `notify.*` action, or empty for a persistent notification that is dismissed
+  once the error clears). Czech or English words by the HA language
+  (`robot_error.ERROR_TEXT`), the room in brackets.
+- New bundled blueprint "AnyVac — Robot error with room" on the event. The
+  old "Vacuum error" blueprint stays as it was (installed copies are never
+  replaced).
+
+## [1.81.0] - 2026-12-17
+
+Pairs with card 1.81.0. docs/57 §12 (ideas from Vacuum Orchestrator and
+roborock-vacuum-map-card).
+
+- **The mop waits for its water, mop and dock tanks.** Before a wet room is
+  sent the runner checks the robot and its dock (new `station.py`): mop not
+  attached, water tank not in, robot out of water (only without a refilling
+  dock — a washing dock fills the robot before it mops), clean water tank
+  empty or not refilling, dirty water tank full or not draining, and the
+  water-related dock errors (`water_empty`, `waste_water_tank_full`,
+  `dirty_tank_latch_open`, `cleaning_tank_full_or_blocked`). While one holds,
+  the wet item stays queued with `held: "station"` and `held_reason`, the
+  robot's dry items go on, no pre-wash is started (queue phase `station`), a
+  job warning says why — and the item goes on by itself once the state
+  clears. Until 1.80 the room was sent, failed and ended blocked as
+  `water_shortage`. A signal a robot or dock does not report holds nothing.
+- `dock_status` carries `clean_water_box` / `dirty_water_box` (enum names of
+  the dock tanks, the fields the core `clean_box_empty` / `dirty_box_full`
+  binary sensors read).
+- `anyvac.plan` / `anyvac.clean` return `plan.station` `{vacuum: reason}` for
+  mop robots that cannot mop right now; `job_progress` rows carry
+  `held_reason`.
+
+## [1.80.2] - 2026-12-17
+
+Pairs with card 1.80.0 (card unchanged). docs/55 §9.
+
+- **"Finished or not" follows the robot's usual coverage of the room.** The
+  completion % stays geometric (docs/45), but the map can show floor a robot
+  never reaches — S7 MaxV always ends the Bathroom at ~70 % (the shower tray
+  behind a step). The docs/55 thresholds (80 % after a robot error or a stop,
+  50 % for a vacuum pass that turned home early) and the reach-mask record
+  threshold (80 %) are now taken of what that robot usually covers in that
+  room: the median of its last 5 finished, error-free cleans per kind. A
+  changed room takes over within 5 cleans; with fewer than 3 samples the
+  thresholds stay as before. New store `.storage/anyvac_typical_cover`;
+  `anyvac.reset_learning` (baselines) clears it with the room completion.
+
+## [1.80.1] - 2026-12-17
+
+Pairs with card 1.80.0 (card unchanged). docs/55 §8.
+
+- Field test 2026-12-17 of 1.80.0 passed: S6 sent home from the Kitchen after
+  1.5 min → dry pass "stopped early", mop held, job open; the Kitchen started
+  again from the Roborock app → taken as done on its turn home, S8 washed and
+  mopped 4 s later.
+- **Warnings go once the problem is gone.** A job warning tied to a room
+  ("left the room unfinished", "stopped on an error", "mopping waits, the
+  vacuuming did not finish", …) disappears from `job_progress.warnings` when
+  that room is done, queued again or removed. Unrelated warnings stay.
+- **A held mop has no time.** The finish of the job leaves it out and is
+  "not before" (`open_wait: true`); with only held work left `finish_at` and
+  `eta_min_left` are null (the card shows "Cleaning").
+
 ## [1.80.0] - 2026-12-16
 
 Pairs with card 1.80.0. docs/55 §8.

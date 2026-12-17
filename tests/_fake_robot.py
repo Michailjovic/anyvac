@@ -91,7 +91,13 @@ class Robot:
         self.taken.append(list(segments))
         self.data.update(in_cleaning=True, status_state="segment_cleaning",
                          target_segments=sorted(segments), repeat=repeat)
-        self.data["mop_signal"] = {"fan_speed_name": "balanced"}  # firmware default
+        # Firmware default settings; hardware status (mop, water box) stays.
+        self.data["mop_signal"] = {"fan_speed_name": "balanced", **_hardware(self.data["mop_signal"])}
+
+
+def _hardware(ms: dict[str, Any]) -> dict[str, Any]:
+    """The mop / water box status of a mop signal (not a setting)."""
+    return {k: v for k, v in ms.items() if k.startswith("water_box_")}
 
 
 class FakeServices:
@@ -121,7 +127,7 @@ class FakeServices:
             elif service == "return_to_base":
                 robot.data["status_state"] = "returning_home"
             elif service == "set_fan_speed":
-                robot.data["mop_signal"] = {"fan_speed_name": data["fan_speed"]}
+                robot.data["mop_signal"] = {"fan_speed_name": data["fan_speed"], **_hardware(robot.data["mop_signal"])}
                 st = self.hass.entity_states.get(ent)
                 if st is not None:  # the entity follows (no event: nothing to undo)
                     st.attributes = {**st.attributes, "fan_speed": data["fan_speed"]}

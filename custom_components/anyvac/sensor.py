@@ -109,6 +109,8 @@ class AnyVacMapSensor(CoordinatorEntity[AnyVacCoordinator], SensorEntity):
             "presets", "preset_active", "presets_set",
             # 1.78.0 — error recorder (docs/55 §7, DEV).
             "last_incident",
+            # 1.83.0 — camera obstacles (docs/57 §12).
+            "obstacles", "obstacles_px", "obstacles_home_px",
         }
     )
 

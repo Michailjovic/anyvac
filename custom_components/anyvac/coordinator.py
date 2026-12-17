@@ -39,7 +39,8 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from . import coverage as covmod
-from . import errorrec, homeframe, livediff, localchannel
+from . import errorrec, homeframe, livediff, localchannel, robot_error
+from . import typical as typicalmod
 from . import reach as reachmod
 from . import roles as rolesmod
 from . import presets as presetsmod
@@ -51,7 +52,10 @@ from .const import (
     DEFAULT_EXPOSE_LEGACY_MM,
     DEFAULT_LIVE_CLOUD,
     DEFAULT_LIVE_CLOUD_INTERVAL,
+    DEFAULT_ERROR_NOTIFY,
+    DEFAULT_ERROR_NOTIFY_TARGET,
     DEFAULT_ERROR_RECORDER,
+    DEFAULT_ERROR_SETTLE,
     DEFAULT_LIVE_DIFF,
     DOMAIN,
     LIVE_DIFF_BACKOFF_S,
@@ -67,7 +71,10 @@ from .const import (
     OPT_EXPOSE_LEGACY_MM,
     OPT_LIVE_CLOUD,
     OPT_LIVE_CLOUD_INTERVAL,
+    OPT_ERROR_NOTIFY,
+    OPT_ERROR_NOTIFY_TARGET,
     OPT_ERROR_RECORDER,
+    OPT_ERROR_SETTLE,
     OPT_LIVE_DIFF,
     PATH_MAX_POINTS,
     ROBOROCK_DOMAIN,
@@ -586,6 +593,55 @@ def _merge_room_overrides(
     return stored_rooms
 
 
+# 1.83.0 (docs/57 §12): at most this many obstacles are published per vacuum.
+OBSTACLES_MAX = 60
+
+
+def _extract_obstacles(map_data: Any) -> list[dict[str, Any]]:
+    """Obstacles the robot's camera saw (S7 MaxV, S8 …), in its mm space.
+
+    `obstacles` and `obstacles_with_photo` of the parsed map, the ones the
+    user marked as ignored left out; one record per spot. `type` is
+    Roborock's obstacle code, `label` the parser's name for it (None when the
+    code is unknown), `photo` whether the robot took a photo of it.
+    """
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[int, int]] = set()
+    for attr in ("obstacles_with_photo", "obstacles"):
+        for ob in getattr(map_data, attr, None) or []:
+            x, y = getattr(ob, "x", None), getattr(ob, "y", None)
+            if x is None or y is None:
+                continue
+            key = (int(round(x)), int(round(y)))
+            if key in seen:
+                continue
+            seen.add(key)
+            det = getattr(ob, "details", None)
+            typ = getattr(det, "type", None)
+            conf = getattr(det, "confidence_level", None)
+            out.append({
+                "x": float(x),
+                "y": float(y),
+                "type": int(typ) if isinstance(typ, (int, float)) else None,
+                "label": getattr(det, "description", None),
+                "confidence": round(float(conf), 2) if isinstance(conf, (int, float)) else None,
+                "photo": bool(getattr(det, "photo_name", None)) or attr == "obstacles_with_photo",
+            })
+            if len(out) >= OBSTACLES_MAX:
+                return out
+    return out
+
+
+def _obstacles_to(obstacles: list[dict[str, Any]], fn: Callable[[dict[str, float]], dict[str, float] | None]) -> list[dict[str, Any]]:
+    """The same obstacles with their point moved by `fn` (px or home px)."""
+    res: list[dict[str, Any]] = []
+    for ob in obstacles or []:
+        q = fn({"x": ob["x"], "y": ob["y"]})
+        if q:
+            res.append({**{k: v for k, v in ob.items() if k not in ("x", "y")}, "x": q["x"], "y": q["y"]})
+    return res
+
+
 def _px_point(
     p: dict[str, float] | None, aff: tuple[float, float, float, float, float, float]
 ) -> dict[str, float] | None:
@@ -764,6 +820,7 @@ def _apply_home_frame_contract(
         device.data["charger_home_px"] = None
         device.data["path_dry_home_px"] = []
         device.data["path_wet_home_px"] = []
+        device.data["obstacles_home_px"] = []
         for room in device.data.get("rooms", []):
             room["bbox_home_px"] = None
             room["outline_home_px"] = None
@@ -791,6 +848,9 @@ def _apply_home_frame_contract(
         device.data.get("vacuum_position"), rec, frame
     )
     device.data["charger_home_px"] = _home_px_point(device.data.get("charger"), rec, frame)
+    device.data["obstacles_home_px"] = _obstacles_to(
+        device.data.get("obstacles") or [], lambda p: _home_px_point(p, rec, frame)
+    )
     device.data["path_dry_home_px"] = [
         seg_px
         for seg in path_dry
@@ -1017,6 +1077,14 @@ def _dock_error_name(err: Any) -> str | None:
         return None
     name = getattr(err, "name", None)
     return str(name) if name else f"code_{int(err)}"
+
+
+def _enum_name(value: Any) -> str | None:
+    """Name of an enum status value, None when not reported."""
+    if value is None:
+        return None
+    name = getattr(value, "name", None)
+    return str(name) if name else str(value)
 
 
 def _raw_map_bytes(coord: Any) -> bytes | None:
@@ -1492,6 +1560,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # (`transit.floor_minutes`, computed in the executor when the map
         # changes), measured transits on top (last 5 per robot and pair, low median).
         self._transit_store: Store = Store(hass, 1, f"{DOMAIN}_transit")
+        # docs/55 §9 (1.80.2): usual floor % per robot/room/kind (`typical.py`).
+        self._typical_store: Store = Store(hass, 1, f"{DOMAIN}_typical_cover")
+        self._typical: dict[str, dict[str, dict[str, list[float]]]] = {}
         self._transit_learned: dict[str, dict[str, dict[str, float]]] = {}
         self._transit_samples: dict[str, dict[str, dict[str, list[float]]]] = {}
         self._transit_default: dict[str, dict[str, dict[str, float]]] = {}
@@ -1552,6 +1623,14 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         self.error_recorder: errorrec.ErrorRecorderHub | None = (
             errorrec.ErrorRecorderHub(hass, self, self._incidents_store)
             if entry.options.get(OPT_ERROR_RECORDER, DEFAULT_ERROR_RECORDER) else None
+        )
+        # 1.82.0 (docs/57 §12): `anyvac_robot_error` with the room from the
+        # map, and the optional notification.
+        self.robot_errors = robot_error.RobotErrorWatcher(
+            hass, self,
+            settle_s=float(entry.options.get(OPT_ERROR_SETTLE, DEFAULT_ERROR_SETTLE)),
+            notify=bool(entry.options.get(OPT_ERROR_NOTIFY, DEFAULT_ERROR_NOTIFY)),
+            target=entry.options.get(OPT_ERROR_NOTIFY_TARGET, DEFAULT_ERROR_NOTIFY_TARGET),
         )
         self._live: dict[str, livediff.LiveTrail] = {}
         self._live_pub: dict[str, dict[str, Any]] = {}
@@ -1887,8 +1966,10 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                 if kr.cells:
                     cells |= kr.cells
                     used.append(k)
+            usual = max((self._usual_floor(duid, nm, k) or 100.0 for k in used), default=100.0)
             rec = reachmod.make_record(
                 cells, rg.reach, segment_id=rg.segment_id, kinds=used, map_index=map_index, at=at,
+                min_floor=typicalmod.scaled(100 * reachmod.REACH_MIN_FLOOR, usual) / 100,
             )
             if rec is None:
                 continue
@@ -2137,6 +2218,22 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                 if not self._room_coverage[rnm]:
                     self._room_coverage.pop(rnm)
             self._delay_save(self._cov_pct_store, lambda: self._room_coverage, 2)
+            # docs/55 §9: the usual coverage per robot/room/kind goes with it.
+            table = self.__dict__.setdefault("_typical", {})
+            for dd in list(table):
+                if duid and dd != duid:
+                    continue
+                for rnm in list(table[dd]):
+                    if room and rnm != room:
+                        continue
+                    for k in kinds:
+                        table[dd][rnm].pop(k, None)
+                    if not table[dd][rnm]:
+                        table[dd].pop(rnm)
+                if not table[dd]:
+                    table.pop(dd)
+            if getattr(self, "_typical_store", None) is not None:
+                self._delay_save(self._typical_store, lambda: self._typical, 2)
         self.async_update_listeners()
 
     def pct_to_mm(self, duid: str, x_pct: float, y_pct: float) -> tuple[int, int] | None:
@@ -2664,7 +2761,18 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         robots = {duid: self._live_robot_model(duid, q) for duid, q in queues.items()}
         stops: dict[str, list[dict[str, Any]]] = {}
         times = simulate_queues(robots, stops)
-        left = max((f for _, f in times.values()), default=0.0)
+        # docs/55 §8 (1.80.1): a mop held by a failed dry pass has no time — it
+        # waits for Retry, the robot or Cancel. The finish leaves it out ("not
+        # before"); with only held work left there is no finish time at all.
+        held_ids = {
+            it.get("id") for q in queues.values() for it in q.get("items") or []
+            if it.get("held") and it.get("state") == "queued"
+        }
+        left = max((f for iid, (_, f) in times.items() if iid not in held_ids), default=0.0)
+        only_held = bool(held_ids) and not any(
+            it.get("state") in ("queued", "sent", "active") and it.get("id") not in held_ids
+            for q in queues.values() for it in q.get("items") or []
+        )
 
         def at(minutes: float) -> str:
             return (now + timedelta(minutes=minutes)).isoformat(timespec="seconds")
@@ -2726,6 +2834,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     # docs/55 §8: the mop waits for a dry pass that failed —
                     # no time to give it (Retry, the robot or Cancel decide).
                     row["held"] = it["held"]
+                    if it.get("held_reason"):
+                        # docs/57 §12 (1.81.0): why the station holds the mop.
+                        row["held_reason"] = it["held_reason"]
                     row["start_at"] = row["finish_at"] = None
                 if it.get("kind") == "wet" and state == "queued":
                     row["waits_for"] = sorted(
@@ -2800,13 +2911,13 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             "schema": 2,
             "job_id": st.get("job_id"),
             "started_at": started.isoformat(timespec="seconds") if hasattr(started, "isoformat") else started,
-            "finish_at": at(left),
-            "eta_min_left": round(left, 1),
+            "finish_at": None if only_held else at(left),
+            "eta_min_left": None if only_held else round(left, 1),
             "finish_band_min": finish_band,
             "confidence": worst_confidence(levels),
             # docs/54 B6: a wait on an entity alone has no minutes — the finish
             # time above is the earliest one.
-            "open_wait": any(
+            "open_wait": bool(held_ids) or any(
                 it.get("type") == "wait" and not it.get("wait_min")
                 and it.get("state") in ("queued", "active")
                 for q in queues.values() for it in q.get("items") or []
@@ -2831,6 +2942,14 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         warnings = st.setdefault("warnings", [])
         if text not in warnings:
             warnings.append(text)
+            self.async_update_listeners()
+
+    def remove_job_warning(self, text: str) -> None:
+        """A job warning whose problem is gone (docs/55 §8, 1.80.1)."""
+        st = self._job_state
+        warnings = (st or {}).get("warnings") or []
+        if text in warnings:
+            warnings.remove(text)
             self.async_update_listeners()
 
     def save_job(self, snapshot: dict[str, Any] | None) -> None:
@@ -3865,6 +3984,39 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     out[kind] = res["floor"]
         return out
 
+    def _usual_floor(self, duid: str, room: str, kind: str) -> float | None:
+        """docs/55 §9: the usual floor % of this robot in `room` (median of its
+        last finished clean), None while unknown."""
+        samples = ((self.__dict__.get("_typical") or {}).get(duid) or {}).get(room, {}).get(kind)
+        return typicalmod.usual(samples)
+
+    def _floor_reaches(self, duid: str, room: str, floors: dict[str, int], threshold: float) -> bool:
+        """Any measured kind at `threshold` % of the robot's usual coverage."""
+        return any(
+            f >= typicalmod.scaled(threshold, self._usual_floor(duid, room, k))
+            for k, f in floors.items()
+        )
+
+    def _note_typical(self, duid: str, rows: list[dict[str, Any]]) -> None:
+        """docs/55 §9: a room finished without an error, stop or early turn
+        adds its floor % to the robot's usual coverage of that room."""
+        fired = (self.__dict__.get("_task_rooms_done") or {}).get(duid) or set()
+        table = self.__dict__.setdefault("_typical", {})
+        changed = False
+        for row in rows:
+            nm = row.get("room")
+            if (not row.get("cleaned") or row.get("incomplete") or row.get("error")
+                    or nm not in fired):
+                continue
+            for kind, floor in self._floors(duid, nm).items():
+                if floor < 5:
+                    continue
+                kinds = table.setdefault(duid, {}).setdefault(nm, {})
+                kinds[kind] = typicalmod.add_sample(kinds.get(kind), floor)
+                changed = True
+        if changed and getattr(self, "_typical_store", None) is not None:
+            self._delay_save(self._typical_store, lambda: self._typical, 10)
+
     def _error_incomplete(self, device: AnyVacDevice, room: str) -> str | None:
         """Why `room` is not finished this task (docs/55), or None:
         the error code when it hit an error and covered less than
@@ -3874,18 +4026,21 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         duid = device.duid
         floors = self._floors(duid, room)
         code = self._room_error(duid, room)
+        # docs/55 §9 (1.80.2): thresholds relative to the robot's usual
+        # coverage of the room (a shower tray it never reaches).
         if code is not None:
-            if floors and max(floors.values()) >= ERROR_COMPLETE_FLOOR_PCT:
+            if floors and self._floor_reaches(duid, room, floors, ERROR_COMPLETE_FLOOR_PCT):
                 return None
             return code
         if self._task_interrupted(duid) and room in (self._task_item.get(duid) or ()):
             # docs/55 §6: the task ended from a stop, the room is not done
             # unless it was covered all but a little anyway.
-            if floors and max(floors.values()) >= ERROR_COMPLETE_FLOOR_PCT:
+            if floors and self._floor_reaches(duid, room, floors, ERROR_COMPLETE_FLOOR_PCT):
                 return None
             return "interrupted"
         dry = floors.get("dry")
-        if dry is not None and "wet" not in floors and dry < DRY_INCOMPLETE_FLOOR_PCT:
+        if (dry is not None and "wet" not in floors
+                and dry < typicalmod.scaled(DRY_INCOMPLETE_FLOOR_PCT, self._usual_floor(duid, room, "dry"))):
             return "stopped_early"
         return None
 
@@ -4087,6 +4242,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         in_job = duid in self._job_rooms or bool(self._task_item.get(duid))
         event = self._run_event(device)
         event["rooms_result"] = self._task_result(device)
+        self._note_typical(duid, event["rooms_result"])
         errors = list(self.__dict__.get("_task_errors", {}).get(duid) or [])
         if errors:
             event["errors"] = errors
@@ -4466,6 +4622,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                 str(d): {str(k): float(v) for k, v in row.items() if isinstance(v, (int, float))}
                 for d, row in wa.items() if isinstance(row, dict)
             }
+        ty_store = getattr(self, "_typical_store", None)
+        ty = await ty_store.async_load() if ty_store else None
+        self._typical = typicalmod.clean_payload(ty)
         tr_store = getattr(self, "_transit_store", None)
         tr = await tr_store.async_load() if tr_store else None
         if isinstance(tr, dict):
@@ -5237,6 +5396,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     self._update_history(device)
                     self._detect_room_done(device)
                     self._track_and_emit(device)
+                    watcher = self.__dict__.get("robot_errors")
+                    if watcher is not None:
+                        watcher.on_code(device.duid, device.data.get("vacuum_error"))
                     self._attribute_points(device)
                     self._note_transit(device)
                     self._note_wash(device)
@@ -5322,6 +5484,10 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                             device.data.get("vacuum_position"), aff
                         )
                         device.data["charger_px"] = _px_point(device.data.get("charger"), aff)
+                        # 1.83.0 (docs/57 §12): camera obstacles for the map.
+                        device.data["obstacles_px"] = _obstacles_to(
+                            device.data.get("obstacles") or [], lambda p: _px_point(p, aff)
+                        )
                         # Segment-preserving px conversion: one sub-list per contiguous
                         # run (drop segments that yield zero valid px points). Both dry
                         # and wet are segmented (docs/27) — same shape, same conversion.
@@ -5351,6 +5517,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     else:
                         device.data["vacuum_position_px"] = None
                         device.data["charger_px"] = None
+                        device.data["obstacles_px"] = []
                         device.data["path_dry_px"] = []
                         device.data["path_wet_px"] = []
                         for room in device.data.get("rooms", []):
@@ -5486,6 +5653,15 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                 rec.on_status(duid, coord)
             except Exception as err:  # noqa: BLE001 - a recorder must never break the poll
                 _LOGGER.debug("AnyVac error recorder: %s", err)
+        watcher = self.__dict__.get("robot_errors")
+        if watcher is not None:
+            # 1.82.0: the robot's error code straight from the push.
+            status = getattr(getattr(coord, "properties_api", None), "status", None)
+            if status is not None:
+                try:
+                    watcher.on_code(duid, _dock_error_name(getattr(status, "error_code", None)))
+                except Exception as err:  # noqa: BLE001 - never break the listener
+                    _LOGGER.debug("AnyVac robot error watcher: %s", err)
         raw = _raw_map_bytes(coord)
         if duid is None or raw is None:
             return
@@ -5843,6 +6019,8 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
     async def async_shutdown(self) -> None:
         """Unsubscribe from Roborock before the base shutdown."""
         self.unsubscribe_roborock()
+        if self.__dict__.get("robot_errors") is not None:
+            self.robot_errors.stop()
         for unsub in self._ct_trace_unsub:
             unsub()
         self._ct_trace_unsub = []
@@ -5890,6 +6068,11 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         except Exception as err:  # noqa: BLE001 - debug data must never break the update
             _LOGGER.debug("AnyVac: debug extraction failed: %s", err)
             data["debug_map"] = None
+        try:
+            data["obstacles"] = _extract_obstacles(map_data)
+        except Exception as err:  # noqa: BLE001 - obstacles must never break the update
+            _LOGGER.debug("AnyVac: obstacle extraction failed: %s", err)
+            data["obstacles"] = []
 
         # Which Roborock image entity shows THIS map (card 1.62.1): Roborock
         # makes one per saved floor and keeps all of them "live", so the card
@@ -5983,6 +6166,13 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             # Is the dryer running right now? Same field HA 2026.9's own
             # `switch.<vacuum>_mop_drying` reads for its `is_on`.
             "dry_status": _s("dry_status"),
+            # Dock tanks (docs/57 §12, 1.81.0): enum NAMES of the clean and
+            # dirty water box (`ClearWaterBoxStatus` / `DirtyWaterBoxStatus`,
+            # "okay" when fine, None without a washing dock) — the same
+            # fields the core `clean_box_empty` / `dirty_box_full` binary
+            # sensors read. `station.wet_block` holds a mop on them.
+            "clean_water_box": _enum_name(_s("clear_water_box_status")),
+            "dirty_water_box": _enum_name(_s("dirty_water_box_status")),
         }
         # Dock CAPABILITIES (2026-09-02). docs/26 §3 said HA/firmware has no
         # documented way to report which dock accessories are installed, so the

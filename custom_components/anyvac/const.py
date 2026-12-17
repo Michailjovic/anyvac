@@ -67,6 +67,16 @@ LIVE_VIEW_TTL_S = 90.0
 # Off by default; the user turns it on in the options.
 OPT_ERROR_RECORDER = "error_recorder"
 DEFAULT_ERROR_RECORDER = False
+# 1.82.0 (docs/57 §12): notifications about robot errors, sent by the
+# integration (event `anyvac_robot_error` fires either way).
+OPT_ERROR_NOTIFY = "error_notify"
+DEFAULT_ERROR_NOTIFY = False
+OPT_ERROR_NOTIFY_TARGET = "error_notify_target"
+DEFAULT_ERROR_NOTIFY_TARGET = ""
+OPT_ERROR_SETTLE = "error_settle_s"
+DEFAULT_ERROR_SETTLE = 30
+ERROR_SETTLE_MIN = 0
+ERROR_SETTLE_MAX = 300
 
 
 # 1.51.8 (plan po auditu, B2): every `.storage` file the integration writes, as
@@ -99,4 +109,5 @@ STORE_KEYS: tuple[str, ...] = (
     "saved_zones",
     "room_rules",
     "incidents",
+    "typical_cover",
 )
