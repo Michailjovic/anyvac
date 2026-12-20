@@ -13,7 +13,10 @@ floorplan and run zone / pin-and-go cleaning with **no manual calibration**.
 
 - The official **Roborock** integration set up and working (AnyVac reads from it;
   it does not open its own Roborock connection).
-- Home Assistant 2026.11.0 or newer (the version the integration is tested on; it also needs the official `roborock` integration).
+- Home Assistant 2026.12.3 or newer — the version the integration is tested on
+  (its Roborock integration ships python-roborock 7.26.1). HACS will not offer
+  an update to an older Home Assistant; each new release raises this to the
+  version it was tested on.
 
 ## Install
 

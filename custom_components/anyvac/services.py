@@ -80,7 +80,7 @@ from homeassistant.exceptions import (
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
-from . import dpsprobe, livediff, localprobe
+from . import dpsprobe, livediff, localprobe, mapblocks
 from . import reach as reachmod
 from .const import DOMAIN
 from .jobrunner import JobRunner, _active_jobs as _runner_jobs
@@ -678,6 +678,9 @@ PROBE_MAP_RATE_SCHEMA = vol.Schema(
         # docs/48 §4.2 experiment: params sent with get_dynamic_map_diff
         # (local transport only), e.g. [0] or {"nonce": 0}.
         vol.Optional("diff_params"): vol.Any(list, dict, int, str),
+        # docs/57 §14: send the nonce of the map the integration holds
+        # (block 34) — `{"nonce": <map nonce>}`, read before every diff.
+        vol.Optional("diff_nonce", default=False): bool,
     }
 )
 
@@ -2845,10 +2848,24 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
             if call.data["dynamic_diff"]:
 
                 diff_params = call.data.get("diff_params")
+                use_nonce = call.data.get("diff_nonce", False)
+                if use_nonce and mapblocks.nonce_table(
+                    getattr(trait, "raw_api_response", None) or b""
+                ) is None:
+                    raise HomeAssistantError(
+                        f"anyvac.probe_map_rate: the current map of '{duid}' carries no "
+                        "nonce table (block 34) — diff_nonce cannot be used"
+                    )
 
                 async def diff() -> Any:
+                    params = diff_params
+                    nonce = None
+                    if use_nonce:
+                        nt = mapblocks.nonce_table(getattr(trait, "raw_api_response", None) or b"")
+                        nonce = nt["map"] if nt else None
+                        params = {"nonce": nonce} if nonce is not None else diff_params
                     r = await localprobe.local_request(
-                        v1ch, "get_dynamic_map_diff", params=diff_params
+                        v1ch, "get_dynamic_map_diff", params=params
                     )
                     ack = r["ack"]
                     parsed = livediff.parse_diff(ack)
@@ -2858,9 +2875,16 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
                         # answers `{"nonce": 0, "result": 2}`): show it raw
                         return {
                             "answer": repr(ack)[:150], "ack_error": r["ack_error"],
-                            "protocols": r["protocols"],
+                            "protocols": r["protocols"], "nonce_sent": nonce,
                         }
                     return {  # compact (docs/48 follow-up): what the live poller sees
+                        "nonce_sent": nonce,
+                        "nonce_answer": ack.get("nonce"),
+                        # docs/57 §14: per-element summary without the data blobs
+                        "elements": {
+                            k: {f: v.get(f) for f in ("count", "result", "nonce", "max_len", "start", "len") if v.get(f) is not None}
+                            for k, v in sorted(d.items()) if isinstance(v, dict)
+                        },
                         "start": parsed["start"],
                         "points": len(parsed["points"]),
                         "pos": parsed["pos"],

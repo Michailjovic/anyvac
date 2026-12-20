@@ -39,7 +39,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from . import coverage as covmod
-from . import errorrec, homeframe, livediff, localchannel, robot_error
+from . import errorrec, homeframe, livediff, localchannel, mapblocks, robot_error
 from . import typical as typicalmod
 from . import reach as reachmod
 from . import roles as rolesmod
@@ -6089,6 +6089,18 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             if isinstance(raw, (bytes, bytearray)):
                 data["debug_map"]["raw_len"] = len(raw)
                 data["debug_map"]["raw_sha1"] = hashlib.sha1(raw).hexdigest()[:12]
+                # docs/57 §14: which blocks the map carries and its nonce table
+                # (block 34) — the identity `get_dynamic_map_diff` can be asked
+                # against. Diagnostics only.
+                try:
+                    data["debug_map"]["raw_blocks"] = mapblocks.block_types(raw)
+                    nt = mapblocks.nonce_table(raw)
+                    data["debug_map"]["map_nonce"] = nt["map"] if nt else None
+                    data["debug_map"]["nonce_elements"] = (
+                        {str(k): v for k, v in sorted(nt["elements"].items())} if nt else None
+                    )
+                except Exception as err:  # noqa: BLE001 - debug data must never break the update
+                    _LOGGER.debug("AnyVac: map block scan failed: %s", err)
             else:
                 data["debug_map"]["raw_len"] = None
                 data["debug_map"]["raw_sha1"] = None

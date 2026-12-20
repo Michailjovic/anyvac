@@ -163,3 +163,38 @@ async def test_parsed_map_exposed_like_the_library_trait() -> None:
 async def test_not_locally_connected() -> None:
     with pytest.raises(RuntimeError, match="not connected locally"):
         await localprobe.local_request(_V1(lambda v, r: None, local_ok=False), "get_map_v1")
+
+
+@pytest.mark.asyncio
+async def test_map_split_into_parts_reaches_the_decoder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """python-roborock 7.26: a large map comes as MAP_RESPONSE_PART (300) frames
+    plus one MAP_RESPONSE (301); every frame must reach the library decoder,
+    which buffers the parts and answers with the last one (docs/57 §14)."""
+    part = getattr(RoborockMessageProtocol, "MAP_RESPONSE_PART", None)
+    if part is None:
+        pytest.skip("library without split map frames")
+    seen: list[Any] = []
+
+    def map_dec_factory(_sec: Any) -> Any:
+        buf: list[bytes] = []
+
+        def dec(m: Any) -> Any:
+            seen.append(m.protocol)
+            buf.append(m.data)
+            if m.protocol == part:
+                return None
+            return SimpleNamespace(request_id=m.rid, data=b"".join(buf))
+
+        return dec
+
+    monkeypatch.setattr(v1p, "create_map_response_decoder", map_dec_factory)
+
+    def script(v: _V1, rid: int) -> None:
+        v._mqtt_channel.emit(_msg(part, rid, b"AB"))
+        v._mqtt_channel.emit(_msg(part, rid, b"CD"))
+        v._mqtt_channel.emit(_msg(MAP, rid, b"EF"))
+
+    r = await localprobe.local_request(_V1(script), "get_map_v1", timeout_s=1)
+    assert seen == [part, part, MAP]
+    assert r["map"] == b"ABCDEF" and r["map_via"] == "cloud"
+    assert r["ack_error"] is None

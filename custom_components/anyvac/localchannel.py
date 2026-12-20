@@ -77,6 +77,11 @@ async def local_request(
         version=local.protocol_version,
     )
     map_decoder = create_map_response_decoder(security) if security is not None else None
+    # python-roborock 7.26 splits a large map into MAP_RESPONSE_PART (300) frames
+    # ending with one MAP_RESPONSE (301); its decoder buffers the parts and
+    # returns the map with the last one. Older libraries know neither the
+    # protocol nor the buffering, so parts are only fed when both exist.
+    map_part = getattr(RoborockMessageProtocol, "MAP_RESPONSE_PART", None)
     done = asyncio.get_running_loop().create_future()
     out: dict[str, Any] = {
         "map": None, "map_via": None, "ack": None, "ack_error": None,
@@ -90,7 +95,10 @@ async def local_request(
     def _on(via: str, msg: Any) -> None:
         proto = getattr(msg, "protocol", None)
         out["protocols"][via].append(int(proto) if proto is not None else None)
-        if proto == RoborockMessageProtocol.MAP_RESPONSE and map_decoder is not None:
+        if map_decoder is not None and (
+            proto == RoborockMessageProtocol.MAP_RESPONSE
+            or (map_part is not None and proto == map_part)
+        ):
             try:
                 resp = map_decoder(msg)
             except Exception as err:  # noqa: BLE001

@@ -6,6 +6,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.83.1] - 2026-12-20
+
+Pairs with card 1.83.1. Review of Home Assistant 2026.12.x / python-roborock
+7.26.1 (docs/57 §14): nothing in AnyVac breaks; the full test suite passes
+against 7.26.1.
+
+- **Minimum Home Assistant 2026.12.3** (`hacs.json`), the version this release
+  is tested on. From now on each release raises it to the version it was
+  tested on.
+- **Fixed:** `anyvac.probe_map_rate` (debug) lost maps that python-roborock
+  7.26 sends in several parts (`MAP_RESPONSE_PART` frames ahead of the last
+  `MAP_RESPONSE`); every frame now reaches the library decoder, which joins
+  them. Older libraries without split frames work as before.
+- **Diagnostics:** `debug_map` shows `raw_blocks` (block types of the raw map),
+  `map_nonce` and `nonce_elements` (block 34, the map's nonce table) — own
+  parser `mapblocks.py`, independent of the library version.
+- **Debug:** `anyvac.probe_map_rate` option `diff_nonce` sends
+  `get_dynamic_map_diff` with the nonce of the map the integration holds, to
+  test whether S7 MaxV answers with a nonce (it answered
+  `full_map_required` without one) and whether the answer stops being taken
+  by the Roborock app. The live poller itself is unchanged.
+
 ## [1.83.0] - 2026-12-17
 
 Pairs with card 1.83.0. docs/57 §12 (idea from glow-vacuum-map,
