@@ -82,3 +82,30 @@ def test_old_whole_clean_values_can_be_converted_to_per_pass() -> None:
     assert c._estimates == {"s6": {"Bathroom": {"dry": 2.5}}, "s8": {"Living": {"wet": 19.0, "dry": 3.0}}}
     assert c._est_legacy == set()
     assert c.convert_whole_cleans(2) == 0  # once only
+
+
+def _progress(passes: int, route: str | None, ctype: str, estimates: dict, legacy=()) -> dict:
+    c = object.__new__(AnyVacCoordinator)
+    run = covmod.RunTracker()
+    run.passes = passes
+    run.route = route
+    run.activated = ["Corridor"]
+    run.kind_result = lambda geo, nm, k: None
+    c._runs = {"s6": run}
+    c._geo = {}
+    c._room_elapsed = {"s6": {"Corridor": 159.0}}
+    c._estimates = {"s6": estimates}
+    c._est_legacy = set(legacy)
+    c.resolve_run_kind = lambda duid: (ctype, None)
+    return c._build_progress(SimpleNamespace(duid="s6"))["Corridor"]
+
+
+def test_live_room_time_covers_every_ordered_pass() -> None:
+    """Field 2026-12-21: S6 Corridor on 2 passes, 159 s in, read 70 % of a
+    228 s single-pass estimate — 152 % for S8 half way through its 2nd pass."""
+    p = _progress(2, None, "dry", {"Corridor": {"dry": 3.8}})
+    assert p["est_s"] == 456 and p["time_pct"] == 35
+    wet = _progress(2, "deep_plus", "wet", {"Corridor": {"wet": 2.0, "wet@deep_plus": 2.9}})
+    assert wet["est_s"] == 348                                   # the route's estimate, both passes
+    old = _progress(2, None, "dry", {"Corridor": {"dry": 7.6}}, legacy=[("s6", "Corridor", "dry")])
+    assert old["est_s"] == 456                                   # already a whole clean

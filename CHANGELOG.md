@@ -6,6 +6,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.83.4] - 2026-12-21
+
+Pairs with card 1.83.4.
+
+- **Fixed: a room's live time compared the run against one pass.**
+  `rooms_progress.est_s` took the stored estimate, which has been per pass
+  since 1.63.0, so on two passes `time_pct` passed 100 % half way through and
+  ended near 200 % (field 2026-12-21: S8 Corridor 207 %, S7 Living room
+  287 %). It now covers every ordered pass and prefers the mop route's
+  estimate on a wet run, like the planner; a value learned before 1.63.0
+  (already a whole clean) is not multiplied.
+
 ## [1.83.3] - 2026-12-21
 
 Pairs with card 1.83.3.

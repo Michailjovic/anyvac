@@ -5257,9 +5257,20 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             pcts = [r["pct"] for r in res.values() if r]
             el = elapsed.get(nm)
             er = ests.get(nm) or {}
-            est_min = er.get(ctype) if ctype in ("dry", "wet") else None
-            if est_min is None:
-                est_min = er.get("dry") or er.get("wet")
+            # Estimates are per pass since 1.63.0 (docs/52 §5a) and a wet run
+            # prefers its mop route's; the room's time covers every ordered
+            # pass, so the per-pass value is multiplied — a 2-pass corridor read
+            # 152 % half way through its second pass (field 2026-12-21).
+            key = None
+            route = getattr(run, "route", None)
+            for k in ((f"wet@{route}" if ctype == "wet" and route else None),
+                      ctype if ctype in ("dry", "wet") else None, "dry", "wet"):
+                if k and er.get(k):
+                    key = k
+                    break
+            est_min = er.get(key) if key else None
+            if est_min and not self.estimate_is_whole_clean(duid, nm, key):
+                est_min = est_min * max(1, int(run.passes or 1))
             est_s = round(est_min * 60) if est_min else None
             time_pct = None
             if el is not None and est_s:
