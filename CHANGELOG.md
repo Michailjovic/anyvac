@@ -6,6 +6,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.83.3] - 2026-12-21
+
+Pairs with card 1.83.3.
+
+- **Fixed: a chained room shared its task with the room before it.** When a
+  robot takes its next room on the way home, the map keeps naming the
+  previous room's segment for ~40 s (field 2026-12-21, `task_log`: segs [17]
+  = Bathroom in the first polls of the Corridor task). The task's targets
+  took that segment in and keep it for the whole task, so the drive back
+  through the previous room could be credited to it instead of the room the
+  job sent — the morning's Kitchen → Corridor task gave Corridor 0.5 of
+  ~3.5 min. With a room sent by the job, that room alone is the task's target;
+  a clean without a job item still follows the map's segments.
+- The task log from 1.83.2 stays: the morning's Bathroom that was ignored
+  whole did not repeat in a second chained run, so the log waits for it.
+
 ## [1.83.2] - 2026-12-21
 
 Card unchanged (1.83.1).

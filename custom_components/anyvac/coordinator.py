@@ -3691,7 +3691,15 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         item = self._task_item.get(duid)
         job = self._job_rooms.get(duid)
         if item:
-            names |= set(item)
+            # The room the runner sent IS the task (one room, or a batch). The
+            # map's segments lag a chained task by ~40 s and still name the
+            # previous room (field 2026-12-21, S8 Bathroom → Corridor: segs
+            # [17] = Bathroom for the first polls of the Corridor task) — kept
+            # as a target, that room could take the new task's drive through
+            # it (morning Kitchen → Corridor: Corridor got 0.5 of ~3.5 min).
+            # `_run_targets_seen` is sticky for the task, so the stale room
+            # must never get in.
+            names = set(item)
         elif job:
             names |= set(job)
         if names:
