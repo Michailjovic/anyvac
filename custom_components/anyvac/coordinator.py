@@ -595,6 +595,8 @@ def _merge_room_overrides(
 
 # 1.83.0 (docs/57 §12): at most this many obstacles are published per vacuum.
 OBSTACLES_MAX = 60
+# Entries kept per vacuum in `coverage_debug.task_log` (field 2026-12-21).
+TASK_LOG_MAX = 120
 
 
 def _extract_obstacles(map_data: Any) -> list[dict[str, Any]]:
@@ -1725,6 +1727,10 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # sortie ∪ the job scope) — a later batch's BLOCKS never forgets an
         # earlier one's rooms. {duid: set[room_name]}.
         self._run_targets_seen: dict[str, set[str]] = {}
+        # Field 2026-12-21: a chained room's points were all ignored and the
+        # cause could not be read back. A short in-memory log per vacuum of
+        # the task lifecycle and what each attribution step saw (debug only).
+        self._task_log: dict[str, deque] = {}
         # Was the previous poll genuinely cleaning (in_cleaning and not transit)?
         # The poll right after it closes is still attributed, restricted to the
         # active room (docs/45 §1.2). {duid: bool}.
@@ -3202,6 +3208,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         `repeat` in their status, so their runs counted 1 pass (field
         2026-12-10, both did 2)."""
         reps = self.__dict__.setdefault("_task_repeat", {})
+        self._tlog(duid, "item", rooms=sorted(rooms) if rooms else None)
         if rooms:
             self._task_item[duid] = set(rooms)
             if isinstance(repeat, int) and 1 <= repeat <= 3:
@@ -3466,6 +3473,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         its dry + wet assignment); `None` clears it. Not persisted and does not touch
         `async_update_listeners()` — this is a side-channel for the next poll's
         `_attribute_points`, not user-facing sensor state."""
+        self._tlog(duid, "job", rooms=sorted(rooms) if rooms else None)
         if rooms is None:
             self._job_rooms.pop(duid, None)
             self._task_item.pop(duid, None)
@@ -3836,6 +3844,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         was_gate = self._cov_gate.get(duid, False) or duid in self._harvest_pending
         self._cov_gate[duid] = cleaning_gate
         if not cleaning_gate and not was_gate:
+            if new_by_layer["dry"] and cleaning:
+                self._tlog(duid, "skip", state=device.data.get("status_state"),
+                           pts=len(new_by_layer["dry"]))
             for layer in ("dry", "wet"):
                 run.break_path(layer)
             return
@@ -3863,6 +3874,19 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # A mop carriage that is down while the water is off leaves mop points
         # but no wet floor (S7 MaxV, docs/49 / docs/52 O3): no wet evidence.
         wet_pts = [] if device.data.get("water_off") else new_by_layer["wet"]
+        rooms_hit: dict[str, int] = {}
+        for p in new_by_layer["dry"]:
+            if p.get("x") is not None and p.get("y") is not None:
+                nm = geo.room_at(float(p["x"]), float(p["y"])) or "-"
+                rooms_hit[nm] = rooms_hit.get(nm, 0) + 1
+        self._tlog(
+            duid, "feed", state=device.data.get("status_state"),
+            targets=sorted(targets) if targets is not None else None,
+            item=sorted(self._task_item.get(duid) or ()) or None,
+            restrict=not cleaning_gate, pts=rooms_hit or None,
+            segs=list(device.data.get("target_segments") or []),
+            active=run.active,
+        )
         weights = run.feed(
             geo,
             _xy(new_by_layer["dry"]),
@@ -4202,6 +4226,8 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
 
     def _begin_task(self, device: AnyVacDevice) -> None:
         duid = device.duid
+        self._tlog(duid, "begin", state=device.data.get("status_state"),
+                   item=sorted(self._task_item.get(duid) or ()) or None)
         if duid in self._harvest_pending:
             # The next room came before the next map: learn the last one now,
             # before its measurement is reset.
@@ -4221,6 +4247,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         """End of one task: last seconds of cleaning, the last room's
         ``room_done``, the task's room results, learning, ``clean_finished``."""
         duid = device.duid
+        self._tlog(duid, "close", state=device.data.get("status_state"),
+                   item=sorted(self._task_item.get(duid) or ()) or None,
+                   activated=list((self._runs.get(duid) or covmod.RunTracker()).activated))
         # The last seconds of cleaning arrive with this very poll (the firmware
         # refreshes the map on the state change) — attribute them BEFORE the
         # harvest reads the run (docs/45 §1.2).
@@ -5331,6 +5360,11 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             return None
         return {**(last or {}), "events": list(events or [])}
 
+    def _tlog(self, duid: str, ev: str, **kw: Any) -> None:
+        """Append to the per-vacuum task log (`coverage_debug.task_log`)."""
+        log = self.__dict__.setdefault("_task_log", {}).setdefault(duid, deque(maxlen=TASK_LOG_MAX))
+        log.append({"t": dt_util.utcnow().strftime("%H:%M:%S"), "ev": ev, **kw})
+
     def _coverage_debug(self, device: AnyVacDevice) -> dict[str, Any] | None:
         """What the room-completion tracker currently believes (docs/45) — for the
         card's debug view and field reports."""
@@ -5345,6 +5379,8 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             "finished": list(run.done) if run else [],
             "passes": run.passes if run else None,
             "ignored_mm": {k: round(v) for k, v in (run.ignored if run else {}).items()} or None,
+            "activated": list(run.activated) if run else [],
+            "task_log": list(self.__dict__.get("_task_log", {}).get(device.duid) or ()),
         }
 
     async def _async_update_data(self) -> dict[str, AnyVacDevice]:

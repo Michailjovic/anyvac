@@ -6,6 +6,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.83.2] - 2026-12-21
+
+Card unchanged (1.83.1).
+
+- **Debug: task log.** `coverage_debug` gains `task_log` (last 120 entries per
+  vacuum, in memory only): when the job runner set or cleared the room of a
+  task, when the job scope changed, when a task began and closed, and for
+  every attribution step the robot state, the task's targets, the room the
+  runner sent, whether the step was restricted and which rooms the new path
+  points fell into; plus `activated`. Field test 2026-12-21: S8 took Bathroom
+  on its way home after Corridor, cleaned it for ~3 min, yet every point of
+  that task was ignored (`calib_debug.ignored_mm` Bathroom 4202 mm) and the
+  job marked Bathroom "could not reach the room". A simulation of the same
+  sequence measures the room correctly, so the field cause needs this log.
+
 ## [1.83.1] - 2026-12-20
 
 Pairs with card 1.83.1. Review of Home Assistant 2026.12.x / python-roborock
