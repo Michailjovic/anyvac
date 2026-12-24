@@ -1825,6 +1825,25 @@ async def _probe_map_rate(
     }
 
 
+def _minutes_ahead(planner: Any, coord: Any) -> dict[str, float]:
+    """{duid: minutes} until each robot is through its queue of the running job
+    — the same ETA the card shows. 1.84.1 (field 2026-12-24): a room added to
+    the job went to S6 in the middle of the kitchen while S7 stood free, because
+    the planner took every robot for idle."""
+    jp = getattr(coord, "job_progress", None) or {}
+    now = dt_util.utcnow()
+    out: dict[str, float] = {}
+    for vacuum, q in (jp.get("queues") or {}).items():
+        duid = planner._resolve_duid(str(vacuum))
+        ends = [
+            t for it in q.get("items") or []
+            if it.get("state") in ("queued", "sent", "active") and (t := dt_util.parse_datetime(str(it.get("finish_at") or "")))
+        ]
+        if duid and ends:
+            out[duid] = max(0.0, (max(ends) - now).total_seconds() / 60)
+    return out
+
+
 def _merge_preset_settings(
     svc: str, planner: Any, coord: Any, preset: Any, settings: dict[str, Any] | None
 ) -> dict[str, Any] | None:
@@ -2442,6 +2461,7 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
                 busy = {(r, it["kind"]) for it in job.items() if it["state"] not in ("removed", "blocked") for r in it.get("rooms") or []}
                 # A new room joins the queue of the robot the planner picks,
                 # behind what it already has; the wet pass is gated as usual.
+                planner.ahead = _minutes_ahead(planner, coord)
                 items, _plan = planner.build_tasks(
                     rooms=add, mode=mode or job.mode, pin=call.data.get("pin") or coord.room_pins or None,
                     settings=settings, vacuums=call.data.get("vacuums") or getattr(job, "vacuums", None),

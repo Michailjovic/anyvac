@@ -181,7 +181,7 @@ def no_local(monkeypatch: pytest.MonkeyPatch) -> None:
 def snapshot_raw(monkeypatch: pytest.MonkeyPatch) -> None:
     from custom_components.anyvac import coordinator as coordinator_mod
 
-    monkeypatch.setattr(coordinator_mod, "_raw_map_bytes", lambda rb: rb.snapshot)
+    monkeypatch.setattr(coordinator_mod, "_raw_map_bytes", lambda rb, last=None: rb.snapshot)
 
 
 def test_cloud_tick_needs_a_viewer(no_local: None) -> None:

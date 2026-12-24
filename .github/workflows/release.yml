@@ -1,0 +1,43 @@
+# Releases the version that is on the default branch.
+#
+# To release: commit and push, then Actions → "Release" → Run workflow. The workflow checks the
+# version, runs the tests and Home Assistant's own validation (hassfest), and only then publishes
+# the release (tools/release.js). The tag is created with the release on the tested commit, the
+# text is the version's section in CHANGELOG.md. If a step fails, nothing is published.
+#
+# Why not by hand on GitHub: v1.58.0 was tagged before its code was pushed, and Home Assistant
+# installed 1.57.1 under the new number.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Only from the default branch
+        if: github.ref_name != github.event.repository.default_branch
+        run: echo "::error::Run this on the default branch" && exit 1
+      - uses: actions/checkout@v5
+      - name: Is this version ready?
+        run: node tools/release.js check
+      - name: Home Assistant validation (hassfest)
+        uses: home-assistant/actions/hassfest@master
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: pip install -r requirements_test.txt
+      - run: python -m pytest -q tests
+      - name: Publish
+        run: node tools/release.js publish

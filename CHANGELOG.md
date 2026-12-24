@@ -6,6 +6,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.84.1] - 2026-12-24
+
+Pairs with card 1.84.1. From the 2026-12-24 field test.
+
+- **Fixed: a robot that reports no loaded map dropped out of every plan.** S7
+  MaxV, called home a second after its start, said "no map" from then on:
+  Roborock had no current map and no room names for it, and all rooms went to
+  the other robot. AnyVac keeps using the map the robot had last, as long as
+  Roborock still has it. (After a Home Assistant restart in that state it needs
+  the map to be selected once: `select.<vacuum>_selected_map`.)
+- **Fixed: a room added to a running job went to a robot that was still busy.**
+  The planner took every robot for idle. It now counts the time each one still
+  needs for its own queue, so a free robot gets the room.
+- **Fixed: a room could stay "under way" until the mop wash after it was over.**
+  S8 finished the Bedroom 14 min after its last wash and AnyVac took the way
+  home for the wash every 15 min. Real washes in the middle of a room never
+  came before 15.2 min, so the margin is now 0.75 min (was 1.5).
+
 ## [1.84.0] - 2026-12-24
 
 Pairs with card 1.84.0. Faults found in the 2026-12-24 audit (docs/58) and new

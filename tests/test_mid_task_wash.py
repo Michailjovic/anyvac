@@ -69,6 +69,15 @@ def test_turn_home_well_before_the_interval_ends_the_task(monkeypatch, clock) ->
     assert len(_finished(coord)) == 1
 
 
+def test_a_room_finished_just_before_the_interval_closes_at_once(monkeypatch, clock) -> None:
+    """Field 2026-12-24: Bedroom over 14.0 min after the last wash (interval
+    15) stayed open until the wash at the dock was done, 6.5 min later."""
+    coord = _new_coordinator(monkeypatch, clock)
+    _clean(coord, clock, "s8", HALL, "Hall", 1, **_wet(mop_min_since_wash=13.5))
+    _turn_home(coord, clock, 14.0)
+    assert len(_finished(coord)) == 1
+
+
 @pytest.mark.parametrize("dock", [
     {"wash_interval_min": 15.0, "smart_wash_enabled": True},   # dirt sensing: no signal
     {"wash_interval_min": None, "smart_wash_enabled": False},  # no washing dock

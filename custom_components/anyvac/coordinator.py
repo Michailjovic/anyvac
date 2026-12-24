@@ -98,7 +98,10 @@ LOW_BATTERY_RETURN_PCT = 25
 # wash mode) is the firmware's mid-task mop wash, not the end of the task: the
 # S8 drove home in the middle of Bathroom at 15.2 min of mopping (interval
 # 15 min), washed and finished the room on its own (field 2026-12-10).
-MID_WASH_SLACK_MIN = 1.5
+# 1.84.1: 1.5 -> 0.75. In all 21 washes on record (2026-12-10 … 12-24) the leg
+# before was 15.2 min or longer; the slack only covers the map lag. With 1.5 a
+# Bedroom finished 14.0 min after the last wash stayed "under way" for 6.5 min.
+MID_WASH_SLACK_MIN = 0.75
 # docs/55: a room the robot stopped in on its own error (trapped, brush jammed)
 # counts as cleaned only when it still covered this much of its reachable floor
 # afterwards — the user resumed it and it finished. Field 2026-12-15: S6 got
@@ -1036,7 +1039,21 @@ def _extract_debug(map_data: Any) -> dict[str, Any]:
     return out
 
 
-def _resolve_map_content(coord: Any) -> Any | None:
+def _current_map_flag(home: Any, last: int | None = None) -> int | None:
+    """The flag of the map the robot has loaded; `last` = the one it had before.
+
+    1.84.1 (field 2026-12-24): a robot called home a second after it started
+    says "no map loaded" (`map_status`) although it stands in its dock and its
+    saved maps are all there. Roborock then has no current map and no room
+    names, and AnyVac dropped the robot from every plan. The last map stays in
+    use as long as Roborock still has it."""
+    flag = getattr(getattr(home, "current_map_data", None), "map_flag", None)
+    if flag is not None:
+        return flag
+    return last if last is not None and last in (getattr(home, "home_map_info", None) or {}) else None
+
+
+def _resolve_map_content(coord: Any, last_flag: int | None = None) -> Any | None:
     """Resolve the current (or best-effort fallback) ``MapContent`` object for one
     Roborock v1 coordinator. Factored out of `_extract_device` (docs/40 Fáze 0) so
     `AnyVacCoordinator.raw_map_for` — a second, on-demand caller needing the same
@@ -1047,21 +1064,19 @@ def _resolve_map_content(coord: Any) -> Any | None:
     if home is None:
         return None
     contents = getattr(home, "home_map_content", None) or {}
-    current = getattr(home, "current_map_data", None)
-    flag = getattr(current, "map_flag", None)
+    flag = _current_map_flag(home, last_flag)
     map_content = contents.get(flag) if flag is not None else None
     if map_content is None:
         map_content = next(iter(contents.values()), None)
     return map_content
 
 
-def _current_map_entity(hass: Any, coord: Any, home: Any) -> str | None:
+def _current_map_entity(hass: Any, coord: Any, home: Any, last_flag: int | None = None) -> str | None:
     """The `image` entity of the robot's current map. The Roborock integration
     names it `{duid_slug}_map_{map name or "Map <flag>"}` (its own unique id);
     None when anything on the way is missing."""
     try:
-        current = getattr(home, "current_map_data", None)
-        flag = getattr(current, "map_flag", None)
+        flag = _current_map_flag(home, last_flag)
         infos = getattr(home, "home_map_info", None) or {}
         info = infos.get(flag) if flag is not None else None
         slug = getattr(coord, "duid_slug", None)
@@ -1094,10 +1109,10 @@ def _enum_name(value: Any) -> str | None:
     return str(name) if name else str(value)
 
 
-def _raw_map_bytes(coord: Any) -> bytes | None:
+def _raw_map_bytes(coord: Any, last_flag: int | None = None) -> bytes | None:
     """Raw map bytes of one Roborock v1 coordinator's current map, or None
     (docs/47 — the change test behind the map-snapshot driven refresh)."""
-    map_content = _resolve_map_content(coord)
+    map_content = _resolve_map_content(coord, last_flag)
     raw = getattr(map_content, "raw_api_response", None) if map_content else None
     return raw if isinstance(raw, (bytes, bytearray)) else None
 
@@ -2322,16 +2337,16 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             for coord in getattr(runtime, "v1", None) or []:
                 if getattr(coord, "duid", None) != duid:
                     continue
-                map_content = _resolve_map_content(coord)
+                last = self._last_map_flag(duid)
+                map_content = _resolve_map_content(coord, last)
                 raw = getattr(map_content, "raw_api_response", None) if map_content else None
                 if not isinstance(raw, (bytes, bytearray)):
                     return None
                 home = getattr(getattr(coord, "properties_api", None), "home", None)
-                current = getattr(home, "current_map_data", None) if home else None
                 map_data = getattr(map_content, "map_data", None)
                 add_params = getattr(map_data, "additional_parameters", None) if map_data else None
                 meta: dict[str, Any] = {
-                    "map_flag": getattr(current, "map_flag", None),
+                    "map_flag": _current_map_flag(home, last),
                     "map_index": add_params.get("map_index") if isinstance(add_params, dict) else None,
                     "map_sequence": add_params.get("map_sequence") if isinstance(add_params, dict) else None,
                 }
@@ -5594,7 +5609,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     _LOGGER.debug("AnyVac: failed reading a Roborock coordinator: %s", err)
                     continue
                 if device is not None:
-                    self._note_snapshot(device.duid, _raw_map_bytes(coord))
+                    self._note_snapshot(device.duid, _raw_map_bytes(coord, self._last_map_flag(device.duid)))
                     if self._is_map_fresh(device.duid):
                         # docs/48 §1.3: the new snapshot already contains every
                         # point the live trail added — drop it.
@@ -5896,7 +5911,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     watcher.on_code(duid, _dock_error_name(getattr(status, "error_code", None)))
                 except Exception as err:  # noqa: BLE001 - never break the listener
                     _LOGGER.debug("AnyVac robot error watcher: %s", err)
-        raw = _raw_map_bytes(coord)
+        raw = _raw_map_bytes(coord, self._last_map_flag(duid))
         if duid is None or raw is None:
             return
         prev = self._rb_seen_raw.get(duid)
@@ -6013,7 +6028,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
     def _live_snapshot_anchor(self, duid: str, rb: Any) -> tuple[int, tuple[int, int] | None]:
         """(path points, last point) of the snapshot HA holds for this robot,
         decoded once per snapshot."""
-        raw = _raw_map_bytes(rb)
+        raw = _raw_map_bytes(rb, self._last_map_flag(duid))
         if raw is None:
             return 0, None
         cached = self._live_anchor.get(duid)
@@ -6283,13 +6298,23 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             except Exception:  # noqa: BLE001 — one store must not block the rest
                 _LOGGER.exception("AnyVac: could not write %s on unload", store.key)
 
+    def _last_map_flag(self, duid: str | None) -> int | None:
+        """The map this robot had loaded last (see `_current_map_flag`)."""
+        return (getattr(self, "_map_flags", None) or {}).get(duid or "")
+
     def _extract_device(self, coord: Any) -> AnyVacDevice | None:
         """Extract normalised map data for one Roborock v1 coordinator."""
         home = getattr(getattr(coord, "properties_api", None), "home", None)
         if home is None:
             return None
 
-        map_content = _resolve_map_content(coord)
+        flags: dict[str, int] = getattr(self, "_map_flags", None) or {}
+        last_flag = flags.get(getattr(coord, "duid", None) or "")
+        flag = _current_map_flag(home, last_flag)
+        if flag is not None and flag != last_flag and self is not None and getattr(coord, "duid", None):
+            flags[coord.duid] = flag
+            self._map_flags = flags
+        map_content = _resolve_map_content(coord, flag)
 
         map_data = getattr(map_content, "map_data", None) if map_content else None
         if map_data is None:
@@ -6311,7 +6336,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # Which Roborock image entity shows THIS map (card 1.62.1): Roborock
         # makes one per saved floor and keeps all of them "live", so the card
         # could not tell them apart (S7 MaxV with two maps had none).
-        data["map_entity"] = _current_map_entity(getattr(self, "hass", None), coord, home)
+        data["map_entity"] = _current_map_entity(getattr(self, "hass", None), coord, home, flag)
 
         # docs/40 Fáze 0: raw map bytes inventory (length + short hash) only — the
         # bytes THEMSELVES never go on `debug_map` / any sensor attribute, since
@@ -6342,7 +6367,10 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # MapData.rooms carry no names; merge them from the home trait's room mapping.
         names: dict[int, str] = {}
         try:
-            for room_map in getattr(home, "current_rooms", None) or []:
+            rooms_of_map = getattr(home, "current_rooms", None) or getattr(
+                (getattr(home, "home_map_info", None) or {}).get(flag), "rooms", None,
+            )
+            for room_map in rooms_of_map or []:
                 seg = getattr(room_map, "segment_id", None)
                 nm = getattr(room_map, "name", None)
                 if seg is not None and nm:

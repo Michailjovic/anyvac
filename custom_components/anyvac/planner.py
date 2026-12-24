@@ -462,6 +462,9 @@ class CleanPlanner:
     def __init__(self, hass: HomeAssistant, coordinator: Any) -> None:
         self.hass = hass
         self.coord = coordinator
+        # {duid: minutes} each robot is still busy with the running job
+        # (1.84.1): rooms planned now start only after that.
+        self.ahead: dict[str, float] = {}
         devices = coordinator.data or {}
         # Per-duid room-name -> segment_id map (what each robot can actually clean).
         self.segments: dict[str, dict[str, int]] = {}
@@ -700,7 +703,8 @@ class CleanPlanner:
         self._search_cands[kind] = list(cands)
         self._search_pinned[kind] = set()
         out: dict[str, list[str]] = {}
-        load: dict[str, float] = {d: 0.0 for d in cands}
+        ahead = getattr(self, "ahead", None) or {}
+        load: dict[str, float] = {d: float(ahead.get(d) or 0.0) for d in cands}
         unassigned: list[str] = []
 
         def est_max(room: str) -> float:
@@ -803,6 +807,7 @@ class CleanPlanner:
         bm = getattr(self.coord, "battery_model", None)
         # A mop the dock already washed needs no wash before the first wet room.
         return {"wash_mode": mode, "interval": interval, "batch": batch,
+                "offset": float((getattr(self, "ahead", None) or {}).get(duid) or 0.0),
                 "pre_wash": dd.get("mop_dirty") is not False,
                 "transit": tm(duid) if callable(tm) else {},
                 "place": rp(duid) if callable(rp) else "dock",
