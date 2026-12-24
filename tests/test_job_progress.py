@@ -243,3 +243,14 @@ def test_mop_held_by_the_station_says_why(monkeypatch) -> None:
     row = jp["queues"]["vacuum.s8"]["items"][0]
     assert row["held"] == "station" and row["held_reason"] == "clean_water_empty"
     assert row["start_at"] is None and jp["open_wait"] is True
+
+
+def test_warnings_tied_to_an_item_are_marked(monkeypatch) -> None:
+    """docs/58 A19: the card words these from the item itself."""
+    c = _coord(monkeypatch, _Clock(T0))
+    text = "S6: Bath — stopped on an error (robot_trapped)"
+    st = _state(_queues([_it("b", "Bath", "dry", "blocked", 4, reason="error", warnings=[text])], []))
+    st["warnings"] = [text, "something else"]
+    c.set_job_state(st)
+    assert c.job_progress["item_warnings"] == [text]
+    assert c.job_progress["warnings"] == [text, "something else"]

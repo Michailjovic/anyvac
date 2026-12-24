@@ -36,8 +36,11 @@ def test_rule_checks_and_store_parse() -> None:
 def test_blocking_needs_the_state_now() -> None:
     table = {"Bedroom": [rm.make_rule(DOOR, "off")], "Hall": [rm.make_rule("sensor.nobody", "x")]}
     states = {DOOR: "off"}
-    out = rm.blocking(table, ["Bedroom", "Hall", "Kitchen"], states.get)
+    out = rm.blocking(table, ["Bedroom", "Kitchen"], states.get)
     assert out == [{"room": "Bedroom", "entity_id": DOOR, "state": "off", "action": "skip"}]
+    # docs/58 A9: a rule whose entity cannot be read holds its room.
+    assert rm.blocking(table, ["Hall"], states.get) == [
+        {"room": "Hall", "entity_id": "sensor.nobody", "state": "unavailable", "action": "skip", "unknown": True}]
     states[DOOR] = "on"
     assert rm.blocking(table, ["Bedroom"], states.get) == []
 

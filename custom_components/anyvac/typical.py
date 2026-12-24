@@ -31,10 +31,10 @@ def add_sample(samples: list[float] | None, floor_pct: float) -> list[float]:
     return out[-SAMPLES:]
 
 
-def usual(samples: list[float] | None) -> float | None:
+def usual(samples: list[float] | None, min_samples: int = MIN_SAMPLES) -> float | None:
     """The usual floor % (median), or None while there are too few samples."""
     vals = [float(x) for x in (samples or []) if isinstance(x, (int, float))]
-    if len(vals) < MIN_SAMPLES:
+    if not vals or len(vals) < min_samples:
         return None
     return min(100.0, median(vals))
 

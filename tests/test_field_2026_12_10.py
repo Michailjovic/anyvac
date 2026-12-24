@@ -79,7 +79,7 @@ async def test_guard_watches_the_room_while_the_command_is_in_flight(monkeypatch
             break
     assert inside.is_set()
     corridor = next(it for it in runner.queues["s8"]["items"] if it["room"] == "Corridor")
-    assert corridor["state"] == "sent"
+    assert corridor["state"] in ("sent", "active")  # 1.84.0: accepted while the call is still out
 
     before = len(_fan_calls(rig))
     # The push while the call is still out: cleaning, firmware default suction.
@@ -94,7 +94,7 @@ async def test_guard_watches_the_room_while_the_command_is_in_flight(monkeypatch
 
     gate.set()
     await rig.drain()
-    assert corridor["state"] == "sent"
+    assert corridor["state"] in ("sent", "active")  # 1.84.0: accepted while the call is still out
     runner.finish()
 
 

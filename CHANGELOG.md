@@ -6,6 +6,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.84.0] - 2026-12-24
+
+Pairs with card 1.84.0. Faults found in the 2026-12-24 audit (docs/58) and new
+room times (docs/59).
+
+### Room times
+- **A room's time is measured on the whole task, not put together from map
+  points.** The queue sends one room per command, so the minutes a robot
+  spends actively cleaning in that task are the room's time; washing, charging
+  and pauses are left out. Before, the time was split by trail points and only
+  accepted at (nearly) full floor cover, so rooms the mop cannot reach
+  completely never taught their real time (field: S8 Living room planned
+  14 min, took 55).
+- A room keeps its last 5 measured times per robot, pass and mop route; the
+  plan uses their median. One odd clean no longer moves it.
+- A room without a measured time is estimated from its floor area and the pace
+  of the same robot in other rooms. An older learned value stays in use only
+  while that pace does not contradict it (more than 1.6 ×). No
+  `anyvac.reset_learning` needed: the first finished clean replaces it.
+- The planned timeline washes the mop before a room that would not fit into the
+  wash interval, as the queue really does.
+- `anyvac_run_finished` `rooms_result.active_min` is the time of the whole task.
+
+### Fixed — queue
+- **A robot could start after CANCEL.** Commands took ~11 s in the field, and
+  a job cancelled (or a room removed) meanwhile was still sent. The queue now
+  checks again before every command, and a robot whose command could not be
+  called back is sent home.
+- Adding a room for another vacuum while a command was under way broke the
+  queue step.
+- A slow answer from one robot no longer delays the others.
+- "Skip" followed by a wait or a zone sent the robot an empty clean; it also
+  went around the battery and wash checks.
+- A room that is `blocked` can be added again (`edit_job add`).
+- A job ended by its time limit fires `anyvac_run_finished` and
+  `anyvac_job_finished`; the rooms left are `blocked` with `timeout`.
+- After a Home Assistant restart the job waits up to 10 min for Roborock data
+  before it calls a robot offline, and a room called offline is taken over when
+  the robot finishes it.
+
+### Fixed — room rules
+- **A rule whose entity is `unavailable` / `unknown` now holds the room**
+  instead of letting the robot in. A robot already cleaning the room is not
+  stopped by it. `plan.skipped` / the queue item say so (`unknown`,
+  `rule_unknown`); `ignore_rules: true` still overrides — now for the whole
+  job, it used to end with the start.
+- With two rules on a room, both must let go.
+- Deleting a rule frees the room it held.
+- **A job no longer ends while a rule holds one of its rooms:** it stays open
+  up to 60 min after the last other room and the robot leaves by itself when
+  the rule lets go.
+
+### Fixed — measurement
+- `anyvac_room_done` and "last cleaned" came early when the mop was washed in
+  the middle of a room (field 2026-12-21: up to 52 min).
+- A restart in the middle of a room no longer teaches a short time.
+- The next room's number of passes no longer overwrites the previous one's.
+
+### Other
+- New sensor attribute `mop_blocked`; `job_progress.item_warnings`.
+- Fast-changing attributes (`mop_min_since_wash`, `battery`, …) are no longer
+  written to the recorder.
+
+## [1.83.6] - 2026-12-21
+
+Pairs with card 1.83.5 (no card change).
+
+- **Fixed: the second pass of a room was never recognised when the robot
+  cannot reach most of its floor.** Pass 1 ended only once 85 % of the
+  room's floor was covered and a pass counted as full at 95 %. S8's mop
+  reaches ~83 % of the Living room (~65 % of the Bedroom), so the room read
+  44 % for the whole second pass (field 2026-12-21). Both fractions are now
+  scaled to the robot's usual floor % of that room and kind (the samples of
+  docs/55 §9, one finished clean is enough here), read once per run so the
+  run's own sample never grades it; never above the old values, never below
+  40 % of them. Without a sample nothing changes.
+
 ## [1.83.4] - 2026-12-21
 
 Pairs with card 1.83.4.

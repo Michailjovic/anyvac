@@ -40,7 +40,9 @@ from homeassistant.util import dt as dt_util
 
 from . import coverage as covmod
 from . import errorrec, homeframe, livediff, localchannel, mapblocks, robot_error
+from . import roomtime as roomtimemod
 from . import typical as typicalmod
+from .station import wet_block
 from . import reach as reachmod
 from . import roles as rolesmod
 from . import presets as presetsmod
@@ -113,6 +115,9 @@ DRY_INCOMPLETE_FLOOR_PCT = 50
 # cliff error as `state 12` for under a second, then `paused`), and the user
 # or a timeout ended the task from there. Field 2026-12-16.
 INTERRUPTED_END_STATES = {"paused", "idle", "error"}
+# docs/58 A7: a trajectory longer than this on the first poll after a start (~1
+# min of cleaning) means Home Assistant restarted in the middle of the task.
+MID_TASK_PATH_MM = 12000.0
 # Snapshots further apart than this do not add to the mopping time (a gap is
 # not evidence of mopping).
 MOP_COUNT_GAP_MAX_MIN = 2.0
@@ -1422,6 +1427,19 @@ def _extract_map(map_data: Any, decimate: bool = True) -> dict[str, Any]:
     return out
 
 
+def _path_mm(points: list[dict[str, float]]) -> float:
+    """Length of a trajectory, jumps between separate stretches left out."""
+    total = 0.0
+    for a, b in zip(points, points[1:]):
+        try:
+            d = math.hypot(float(b["x"]) - float(a["x"]), float(b["y"]) - float(a["y"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if d < 1000.0:
+            total += d
+    return total
+
+
 class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
     """Periodically read parsed map data from the Roborock integration."""
 
@@ -2210,6 +2228,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         if estimates:
             _prune(self._estimates)
             _prune(self.__dict__.setdefault("_est_stats", {}))
+            _prune(self.__dict__.setdefault("_est_samples", {}))
             self._est_legacy = {x for x in self._est_legacy if x[2] in (self._estimates.get(x[0]) or {}).get(x[1], {})}
             self._delay_save(self._est_store, self._est_payload, 2)
         if baselines:
@@ -2780,6 +2799,18 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             for q in queues.values() for it in q.get("items") or []
         )
 
+        # docs/58 (1.84.0): rooms held by a room rule — the job waits for them,
+        # and nobody knows when the rule lets go.
+        rule_open = any(
+            it.get("state") == "blocked" and it.get("reason") == "rule" and it.get("rule_resume", True)
+            for q in queues.values() for it in q.get("items") or []
+        )
+        if rule_open and not any(
+            it.get("state") in ("queued", "sent", "active")
+            for q in queues.values() for it in q.get("items") or []
+        ):
+            only_held = True
+
         def at(minutes: float) -> str:
             return (now + timedelta(minutes=minutes)).isoformat(timespec="seconds")
 
@@ -2820,6 +2851,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     row["start_at"] = it.get("accepted_at") or it.get("sent_at")
                 if it.get("reason"):
                     row["reason"] = it["reason"]
+                if it.get("reason") == "rule":
+                    row["rule_entity"] = it.get("rule_entity")
+                    row["rule_unknown"] = bool(it.get("rule_unknown"))
                 if it.get("error"):
                     row["error"] = it["error"]
                 if it.get("type"):
@@ -2923,7 +2957,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             "confidence": worst_confidence(levels),
             # docs/54 B6: a wait on an entity alone has no minutes — the finish
             # time above is the earliest one.
-            "open_wait": bool(held_ids) or any(
+            "open_wait": bool(held_ids) or rule_open or any(
                 it.get("type") == "wait" and not it.get("wait_min")
                 and it.get("state") in ("queued", "active")
                 for q in queues.values() for it in q.get("items") or []
@@ -2938,6 +2972,12 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             # docs/49 A5: pre-clean settings that did not take (e.g. the dry run's
             # `mop_intensity: off`) — the run was NOT blocked, the card may say so.
             "warnings": list(st.get("warnings") or []),
+            # Those of them that belong to an item (its `reason` / `held` says
+            # the same) — the card words these itself, in its language.
+            "item_warnings": sorted({
+                w for q in queues.values() for it in q.get("items") or []
+                for w in it.get("warnings") or [] if it.get("state") != "removed"
+            }),
         }
 
     def add_job_warning(self, text: str) -> None:
@@ -3094,7 +3134,11 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
 
     def _published_room_rules(self) -> dict[str, list[dict[str, Any]]]:
         return {
-            room: [{**r, "active": rulesmod.is_active(r, self._state_of)} for r in rules]
+            room: [
+                {**r, "active": how is not None, **({"unknown": True} if how == "unknown" else {})}
+                for r in rules
+                for how in (rulesmod.holds(r, self._state_of),)
+            ]
             for room, rules in self.__dict__.get("_room_rules", {}).items()
         }
 
@@ -3210,6 +3254,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         reps = self.__dict__.setdefault("_task_repeat", {})
         self._tlog(duid, "item", rooms=sorted(rooms) if rooms else None)
         if rooms:
+            self.__dict__.setdefault("_task_from", {})[duid] = (
+                self.robot_place(duid) if hasattr(self, "_last_task_room") else None
+            )
             self._task_item[duid] = set(rooms)
             if isinstance(repeat, int) and 1 <= repeat <= 3:
                 reps[duid] = repeat
@@ -3455,6 +3502,62 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
 
         self.hass.async_create_task(_run())
 
+    def _state_log(self, duid: str) -> roomtimemod.StateLog:
+        """The robot's state changes (docs/59): every push, polls as a backup."""
+        return self.__dict__.setdefault("_state_logs", {}).setdefault(duid, roomtimemod.StateLog())
+
+    def _note_state_push(self, duid: str | None, coord: Any) -> None:
+        """The moment of a state change as Roborock pushes it — up to 30 s
+        earlier than the map that comes with it."""
+        if duid is None:
+            return
+        status = getattr(getattr(coord, "properties_api", None), "status", None)
+        if status is None:
+            return
+        state = getattr(status, "state_name", None) or getattr(getattr(status, "state", None), "name", None)
+        if isinstance(state, str):
+            self._state_log(duid).note(dt_util.utcnow(), state)
+
+    def _task_minutes(self, duid: str) -> dict[str, Any] | None:
+        """{room, minutes} of the task that just ended, when it was one room:
+        its active cleaning time without the way there. None when it cannot be
+        told (several rooms, a restart in the middle, an error on the way)."""
+        item = self._task_item.get(duid)
+        rooms = set(item) if item else set((self._runs.get(duid) or covmod.RunTracker()).activated)
+        t0 = self.__dict__.get("_task_t0", {}).get(duid)
+        if len(rooms) != 1 or t0 is None or self.__dict__.get("_task_errors", {}).get(duid):
+            return None
+        room = next(iter(rooms))
+        minutes = self._state_log(duid).active_minutes(t0, dt_util.utcnow(), ACTIVE_CLEAN_STATES)
+        if minutes is None:
+            return None
+        frm = self.__dict__.get("_task_from", {}).get(duid) if item else None
+        travel = (self.transit_minutes(duid).get(frm) or {}).get(room) if frm else None
+        if isinstance(travel, (int, float)):
+            minutes = max(minutes * 0.5, minutes - float(travel))
+        return {"room": room, "minutes": round(minutes, 2)}
+
+    def room_area_m2(self, duid: str, room: str) -> float | None:
+        """Floor the robot can reach in a room, from its own map."""
+        geo = (self._geo.get(duid) or (None, None, None))[2]
+        rg = geo.rooms.get(room) if geo is not None else None
+        return len(rg.reach) * (covmod.CELL_MM / 1000.0) ** 2 if rg is not None else None
+
+    def pace_estimate(self, duid: str, room: str, key: str) -> tuple[float | None, int]:
+        """(minutes per pass guessed from the robot's pace, rooms behind it)."""
+        area = self.room_area_m2(duid, room)
+        if not area:
+            return None, 0
+        table = self.__dict__.get("_est_samples", {}).get(duid) or {}
+        times = {r: t for r, keys in table.items() if (t := roomtimemod.typical(keys.get(key)))}
+        areas = {r: a for r in times if (a := self.room_area_m2(duid, r))}
+        rate, n = roomtimemod.pace(times, areas, room)
+        return (round(rate * area, 1) if rate else None), n
+
+    def estimate_measured(self, duid: str, room: str, key: str) -> bool:
+        """The estimate rests on whole-task times (1.84.0), not on an older value."""
+        return bool(((self.__dict__.get("_est_samples", {}).get(duid) or {}).get(room) or {}).get(key))
+
     def discard_task(self, duid: str) -> None:
         """Forget what the running task measured without learning from it: the
         job removed the room mid-clean (docs/52 §3.4) — an interrupted room
@@ -3526,6 +3629,23 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         self._delay_save(self._sel_store, lambda: sorted(self._selected_rooms), 2)
         self.async_update_listeners()
 
+    def _learn_task_time(
+        self, duid: str, room: str, key: str, minutes: float
+    ) -> tuple[float | None, float | None]:
+        """docs/59: one whole-task time per pass. The estimate is the median of
+        the last few; the first one replaces whatever was learned before."""
+        if not (key in ("dry", "wet") or key.startswith("wet@")) or not (0.3 <= minutes <= 300):
+            return None, None
+        keys = self.__dict__.setdefault("_est_samples", {}).setdefault(duid, {}).setdefault(room, {})
+        rec = self._estimates.setdefault(duid, {}).setdefault(room, {})
+        before = rec.get(key) if keys.get(key) else None
+        getattr(self, "_est_legacy", set()).discard((duid, room, key))
+        keys[key] = roomtimemod.add_sample(keys.get(key), minutes)
+        rec[key] = roomtimemod.typical(keys[key])
+        self._learn_estimate_stats(duid, room, key, before, minutes)
+        self._delay_save(self._est_store, self._est_payload, 5)
+        return before, rec[key]
+
     def _learn_estimate(
         self, duid: str, room: str, kind: str | None, minutes: float
     ) -> tuple[float | None, float | None]:
@@ -3537,6 +3657,10 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             return None, None
         rec = self._estimates.setdefault(duid, {}).setdefault(room, {})
         before = rec.get(kind)
+        if self.estimate_measured(duid, room, str(kind)):
+            # Split out of a clean of several rooms — whole-task times are far
+            # closer (docs/59), such a value never dilutes them.
+            return before, before
         legacy = getattr(self, "_est_legacy", set())
         if (duid, room, kind) in legacy:
             # A whole-clean value from before 1.63.0: the first per-pass sample
@@ -3570,6 +3694,12 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         """{n, err} of one learned estimate (docs/54 B3), or None."""
         return ((self.__dict__.get("_est_stats") or {}).get(duid) or {}).get(room, {}).get(kind)
 
+    def estimate_level(self, duid: str, room: str, key: str) -> dict[str, float] | None:
+        """`estimate_stats` for the confidence shown: a value from before 1.84.0
+        has none — its statistics compared one wrong value with the next (S8
+        Living room read "high" while it was 4× too short)."""
+        return self.estimate_stats(duid, room, key) if self.estimate_measured(duid, room, key) else None
+
     def estimate_confidence_table(self, duid: str) -> dict[str, dict[str, dict[str, Any]]]:
         """`rooms_estimate_confidence`: {room: {key: {n, err, level}}}."""
         from .planner import confidence_of
@@ -3577,7 +3707,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         out: dict[str, dict[str, dict[str, Any]]] = {}
         for room, kinds in (self._estimates.get(duid) or {}).items():
             for key in kinds:
-                st = self.estimate_stats(duid, room, key) or {}
+                st = self.estimate_level(duid, room, key) or {}
                 level, err = confidence_of(st, True)
                 out.setdefault(room, {})[key] = {"n": int(st.get("n") or 0), "err": round(err, 3), "level": level}
         return out
@@ -3590,6 +3720,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             "__format": 2,
             "__legacy": sorted(list(x) for x in getattr(self, "_est_legacy", set())),
             "__stats": self.__dict__.get("_est_stats") or {},
+            "__samples": self.__dict__.get("_est_samples") or {},
             **self._estimates,
         }
 
@@ -3744,8 +3875,6 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         run = self._runs.get(duid)
         if run is None:
             run = self._runs[duid] = covmod.RunTracker()
-            if device.data.get("in_cleaning") and device.data.get("status_state") in ACTIVE_CLEAN_STATES:
-                run.partial = True  # first seen mid-task: after a restart
 
         # Slice out the new points per layer (handle a path reset) regardless of state.
         new_by_layer: dict[str, list[dict[str, float]]] = {}
@@ -3858,7 +3987,10 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             for layer in ("dry", "wet"):
                 run.break_path(layer)
             return
-        if cleaning:
+        # Not for the tail of a task that already ended: the job may have named
+        # the next room and ITS passes by now (docs/58 A8 — a 2-pass room was
+        # graded and timed as one pass).
+        if cleaning and duid not in self._harvest_pending:
             rep = device.data.get("repeat")
             if not (isinstance(rep, int) and 1 <= rep <= 3):
                 rep = self.__dict__.get("_task_repeat", {}).get(duid)
@@ -3895,6 +4027,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             segs=list(device.data.get("target_segments") or []),
             active=run.active,
         )
+        # Field 2026-12-21: a mop that never reaches 85 % of the floor never
+        # ended pass 1 — scale "a full pass" to what this robot usually covers.
+        run.usual = lambda room, kind, _d=duid: self._usual_floor(_d, room, kind, min_samples=1)
         weights = run.feed(
             geo,
             _xy(new_by_layer["dry"]),
@@ -3968,6 +4103,13 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
 
         if raw and self._raw_count[duid] >= 2 and raw != self._confirmed_room.get(duid):
             prev = self._confirmed_room.get(duid)
+            run = self._runs.get(duid)
+            if prev and run is not None and run.active == prev and self._task_open.get(duid):
+                # Still at it as far as the measurement says: the robot only
+                # drives through (docs/58 A5 — S8 comes back from a mid-room mop
+                # wash through the Kitchen, already "cleaning" again, and the
+                # Living room was reported done up to 52 min early).
+                return
             self._confirmed_room[duid] = raw
             self._session_confirmed.setdefault(duid, set()).add(raw)
             if prev:
@@ -4016,11 +4158,11 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     out[kind] = res["floor"]
         return out
 
-    def _usual_floor(self, duid: str, room: str, kind: str) -> float | None:
+    def _usual_floor(self, duid: str, room: str, kind: str, min_samples: int = typicalmod.MIN_SAMPLES) -> float | None:
         """docs/55 §9: the usual floor % of this robot in `room` (median of its
         last finished clean), None while unknown."""
         samples = ((self.__dict__.get("_typical") or {}).get(duid) or {}).get(room, {}).get(kind)
-        return typicalmod.usual(samples)
+        return typicalmod.usual(samples, min_samples)
 
     def _floor_reaches(self, duid: str, room: str, floors: dict[str, int], threshold: float) -> bool:
         """Any measured kind at `threshold` % of the robot's usual coverage."""
@@ -4128,6 +4270,14 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         cleaning = bool(device.data.get("in_cleaning"))
         was = self._was_cleaning.get(duid, False)
         state = device.data.get("status_state")
+        self._state_log(duid).note(dt_util.utcnow(), state)
+        # First poll since the start, already cleaning and well on its way: a
+        # restart in the middle of a task (docs/58 A7) — see
+        # `RunTracker.partial`. A task that only just began is measured.
+        mid_task = (
+            duid not in self._prev_state and cleaning and state in ACTIVE_CLEAN_STATES
+            and _path_mm(device.data.get("_path_dry") or []) > MID_TASK_PATH_MM
+        )
         prev_state = self._prev_state.get(duid)
         self._prev_state[duid] = state
         if state == "error" and prev_state != "error" and self._task_open.get(duid):
@@ -4174,6 +4324,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     except Exception:  # noqa: BLE001 - test doubles without a loop
                         pass
             self._begin_task(device)
+            self._runs[duid].partial = mid_task
             self._dry_path_open[duid] = False
             self._wet_path_open[duid] = False
         elif cleaning and not self._task_open.get(duid) and state in ACTIVE_CLEAN_STATES:
@@ -4244,7 +4395,11 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         self._task_rooms_done[duid] = set()
         self.__dict__.setdefault("_task_errors", {})[duid] = []
         self.__dict__.setdefault("_task_end_state", {}).pop(duid, None)
-        self._session_start[duid] = dt_util.utcnow()
+        now = dt_util.utcnow()
+        self._session_start[duid] = now
+        self.__dict__.setdefault("_task_t0", {})[duid] = (
+            self._state_log(duid).active_since(now, ACTIVE_CLEAN_STATES) or now
+        )
         self._session_rooms[duid] = set()
         self._session_confirmed[duid] = set()
         self._room_elapsed[duid] = {}
@@ -4285,6 +4440,14 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             event["errors"] = errors
         event["battery"] = device.data.get("battery")
         event["water_shortage"] = bool((device.data.get("dock_status") or {}).get("water_shortage_status"))
+        task = self._task_minutes(duid)
+        if task is not None:
+            for row in event["rooms_result"]:
+                if row["room"] == task["room"]:
+                    row["active_min"] = round(task["minutes"], 1)
+                    if row.get("incomplete") or not row.get("cleaned"):
+                        task = None  # not a finished room: nothing to learn
+                        break
         self._task_open[duid] = False
         self._task_item.pop(duid, None)
         self.hass.bus.async_fire(f"{DOMAIN}_clean_finished", event)
@@ -4294,7 +4457,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         # already stopped (`in_cleaning` fell) is learned now.
         self._harvest_pending[duid] = {
             "at": dt_util.utcnow(), "polls": 0, "event": event,
-            "job": in_job,
+            "job": in_job, "task": task,
         }
         if not device.data.get("in_cleaning"):
             self._harvest_now(device)
@@ -4318,7 +4481,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         duid = device.duid
         pend = self._harvest_pending.pop(duid, None) or {}
         event = pend.get("event") or self._run_event(device)
-        calibrated = self._harvest_run(device)
+        calibrated = self._harvest_run(device, pend.get("task"))
         if calibrated:
             event["calibrated"] = calibrated
         # A job task stays a job task: its harvest can come after the job
@@ -4469,7 +4632,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
             "duration_min": duration_min,
         }
 
-    def _harvest_run(self, device: AnyVacDevice) -> dict[str, dict[str, Any]]:
+    def _harvest_run(
+        self, device: AnyVacDevice, task: dict[str, Any] | None = None
+    ) -> dict[str, dict[str, Any]]:
         """Close a finished RUN: calibrate, persist the per-room completion % (docs/45),
         clear the one-shot UI state and reset the per-run accumulators.
 
@@ -4517,7 +4682,15 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     rec[f"{kind}_floor"] = res["floor"]
                     coverage_changed = True
         passes = max(1, int(run.passes or 1))
-        for nm, sec in sorted((self._room_elapsed.get(duid) or {}).items()):
+        elapsed = dict(self._room_elapsed.get(duid) or {})
+        # docs/59: a one-room task is timed as a whole (`_task_minutes`), and
+        # its end is the robot's own word that the room is done — no floor %
+        # needed (S8 never covers more than ~83 % of the Living room floor, so
+        # its real 55 min were refused and the first 15 min leg was learned).
+        whole = task["room"] if task else None
+        if whole is not None:
+            elapsed[whole] = task["minutes"] * 60
+        for nm, sec in sorted(elapsed.items()):
             active_min = round(sec / 60)
             # Estimates are learned PER PASS (docs/52 §5a): a room cleaned twice
             # takes about twice as long, and the planner multiplies by the
@@ -4538,15 +4711,16 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     krec["accepted"], krec["reason"] = False, "no evidence of this kind"
                 elif nm not in run.activated:
                     krec["accepted"], krec["reason"] = False, "not cleaned (transit only)"
-                elif pct is None or pct < 100:
+                elif nm != whole and (pct is None or pct < 100):
                     krec["accepted"], krec["reason"] = False, f"completion {pct}% < 100%"
-                elif not (1 <= active_min <= 180):
-                    krec["accepted"], krec["reason"] = False, "active time out of 1-180 min range"
+                elif not (1 <= sec / 60 <= 300):
+                    krec["accepted"], krec["reason"] = False, "active time out of 1-300 min range"
                 else:
-                    before, after = self._learn_estimate(duid, nm, kind, per_pass)
+                    learn = self._learn_task_time if nm == whole else self._learn_estimate
+                    before, after = learn(duid, nm, kind, per_pass)
                     if after is not None and kind == "wet" and run.route:
                         # Per mop route too: deep+ is far slower than standard.
-                        self._learn_estimate(duid, nm, f"wet@{run.route}", per_pass)
+                        learn(duid, nm, f"wet@{run.route}", per_pass)
                     if after is not None:
                         krec["accepted"], krec["reason"] = True, "ok"
                         krec["before"], krec["after"] = before, after
@@ -4882,6 +5056,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                             if not per_pass or (duid, room, k) in legacy_saved:
                                 self._est_legacy.add((duid, room, k))
             self._estimates = loaded
+            self._est_samples = roomtimemod.clean_payload(est.get("__samples"))
             stats = est.get("__stats")
             if isinstance(stats, dict):
                 self._est_stats = {
@@ -5488,6 +5663,9 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
                     }
                     device.data["rooms_estimate_confidence"] = self.estimate_confidence_table(device.duid)
                     device.data["rooms_progress"] = progress
+                    # docs/58 A18: why this robot could not mop right now — the
+                    # card asks for a new plan when it changes.
+                    device.data["mop_blocked"] = wet_block(device.data)
                     device.data["rooms_coverage"] = {k: dict(v) for k, v in self._room_coverage.items()}
                     self._reach_publish(device)
                     device.data.pop("_path_dry", None)
@@ -5701,6 +5879,7 @@ class AnyVacCoordinator(DataUpdateCoordinator[dict[str, AnyVacDevice]]):
         """
         duid = getattr(coord, "duid", None)
         self._note_battery_push(duid, coord)
+        self._note_state_push(duid, coord)
         rec = self.__dict__.get("error_recorder")
         if rec is not None:
             # docs/55 §7: every status push, before the map test below.

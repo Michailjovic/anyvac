@@ -24,6 +24,7 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 from . import battery as batterymod
 from . import presets as presetsmod
 from . import roles as rolesmod
+from . import roomtime as roomtimemod
 from .const import ROBOROCK_DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -185,11 +186,10 @@ def simulate_queues(
     item a robot is working on now, ``est_min`` is what is LEFT of it). Each
     robot runs its items in order. A wet item waits for the dry item(s) of the
     same room(s); dry items never wait. A robot takes the item under way first,
-then the first item in its order whose room is ready, as the runner does.
-Between two items of a room-by-room
-    robot: ``CHAIN_GAP_MIN`` when the next one is sent on the way home, or
+    then the first item in its order whose room is ready, as the runner does.
+    Between two items of a room-by-room robot: ``CHAIN_GAP_MIN`` when the next one is sent on the way home, or
     ``END_WASH_MIN`` when a wet robot docks to wash first (after every room in
-    the app's by-room mode, once the mopping since the last wash reaches the
+    the app's by-room mode, when the next room would run past the wash
     interval in by-time mode). Inside one task the firmware washes on its own
     interval (``WASH_DURATION_MIN`` each). A batch robot is one task.
 
@@ -278,7 +278,12 @@ Between two items of a room-by-room
                 elif not first and not batch:
                     wash_now = prev_kind == "wet" and (
                         mode in ("room", "unknown")
-                        or (mode == "time" and interval and since_wash >= interval)
+                        # The runner's rule (`_wait_reason`, 1.69.0): a room that
+                        # would run past the interval gets the wash first. Until
+                        # 1.83 the model washed only once the interval was over,
+                        # ~15 min short over a whole home (docs/59 §3).
+                        or (mode == "time" and interval
+                            and since_wash + float(it.get("est_min") or 0.0) >= interval)
                     )
                     if wash_now:
                         t += END_WASH_MIN
@@ -568,7 +573,7 @@ class CleanPlanner:
         found = self._estimate_key(duid, room, kind, route)
         if found is None:
             return confidence_of(None, False)
-        stats_of = getattr(self.coord, "estimate_stats", None)
+        stats_of = getattr(self.coord, "estimate_level", None) or getattr(self.coord, "estimate_stats", None)
         stats = stats_of(duid, found[0], found[1]) if callable(stats_of) else None
         return confidence_of(stats, True)
 
@@ -583,18 +588,32 @@ class CleanPlanner:
             rec = ests.get(self._own_room_name(duid, room))
         rec = rec or {}
         room_key = room if room in ests else self._own_room_name(duid, room) if self._paired_names() else room
-        key = None
-        for k in ((f"wet@{str(route).lower()}" if kind == "wet" and route else None), kind, "dry", "wet"):
-            if k and rec.get(k):
-                key = k
-                break
+        passes = max(1, int(repeat or 1))
+        own = f"wet@{str(route).lower()}" if kind == "wet" and route else None
+        key = next((k for k in (own, kind) if k and rec.get(k)), None)
+        measured = getattr(self.coord, "estimate_measured", None)
+        if key is not None and callable(measured) and measured(duid, room_key, key):
+            return float(rec[key]) * passes
+        # docs/59 (1.84.0): not measured as a whole task yet — what the floor
+        # area and the robot's pace in the rooms it knows say.
+        guess, behind = self._pace(duid, room_key, own or kind)
         if key is None:
-            return None
+            if guess is not None:
+                return guess * passes
+            key = next((k for k in ("dry", "wet") if rec.get(k)), None)
+            if key is None:
+                return None
         val = float(rec[key])
         whole = getattr(self.coord, "estimate_is_whole_clean", None)
         if callable(whole) and whole(duid, room_key, key):
             return val  # learned before 1.63.0: already all passes in one
-        return val * max(1, int(repeat or 1))
+        if guess is not None and behind >= roomtimemod.PACE_ROOMS and roomtimemod.old_value_is_off(val, guess):
+            return guess * passes
+        return val * passes
+
+    def _pace(self, duid: str, room: str, key: str) -> tuple[float | None, int]:
+        fn = getattr(self.coord, "pace_estimate", None)
+        return fn(duid, room, key) if callable(fn) else (None, 0)
 
     def _item_estimate(self, duid: str, room: str, kind: str, settings: dict[str, Any] | None) -> float:
         ks = self._settings_for_duid(settings, kind, duid)

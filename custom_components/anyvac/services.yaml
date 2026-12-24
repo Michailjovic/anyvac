@@ -494,8 +494,9 @@ set_room_rule:
     Skip a room while an entity is in a given state (e.g. the bedroom door
     closed). Holds for every vacuum. action "skip" holds the room's waiting
     passes, "stop" also leaves the one under way; with resume they come back
-    when the rule lets go during the job. The same entity in a room replaces
-    its rule; up to 4 per room.
+    when the rule lets go during the job. While the entity is unavailable the
+    room is held too. The same entity in a room replaces its rule; up to 4 per
+    room.
   fields:
     room:
       name: Room

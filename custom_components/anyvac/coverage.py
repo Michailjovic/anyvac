@@ -48,6 +48,21 @@ FULL_FRACTION = 0.95
 SAT_MIN_FRACTION = 0.85
 SAT_WINDOW_MM = 3000.0
 SAT_MAX_GAIN = 0.01
+# Both fractions above assume the robot can reach the whole floor. Some kinds
+# cannot: S8's mop ends the Living room at ~83 % and the Bedroom at ~65 %, so
+# pass 1 never reached 85 % and its % stood at 44 for the whole second pass
+# (field 2026-12-21). With a usual floor % for the robot, room and kind
+# (typical.py, docs/55 §9) both are scaled to it — never above the defaults,
+# never below `MIN_USUAL_SCALE` of them.
+MIN_USUAL_SCALE = 0.4
+
+
+def full_fraction(usual_pct: float | None) -> float:
+    """The floor fraction that counts as a complete pass for a robot that
+    usually ends this room at `usual_pct` % (None = the default)."""
+    if usual_pct is None or usual_pct <= 0:
+        return FULL_FRACTION
+    return FULL_FRACTION * max(MIN_USUAL_SCALE, min(1.0, usual_pct / 100.0))
 # Densification step between two firmware trajectory points (they are
 # ~120 mm apart on average, up to ~330 mm).
 STEP_MM = 25.0
@@ -206,7 +221,10 @@ class KindRun:
     hits: int = 0  # covered reachable cells (running count)
     window: deque = field(default_factory=deque)  # (length, hits)
 
-    def add(self, x: float, y: float, seg_len: float, reach: frozenset[int], passes: int) -> None:
+    def add(
+        self, x: float, y: float, seg_len: float, reach: frozenset[int], passes: int,
+        full: float = FULL_FRACTION,
+    ) -> None:
         for k in stamp(x, y):
             if k not in self.cells:
                 self.cells.add(k)
@@ -220,7 +238,7 @@ class KindRun:
             self.window.popleft()
         n = len(reach)
         if (
-            self.hits >= SAT_MIN_FRACTION * n
+            self.hits >= SAT_MIN_FRACTION * (full / FULL_FRACTION) * n
             and self.length - self.window[0][0] >= SAT_WINDOW_MM * 0.9
             and self.hits - self.window[0][1] < SAT_MAX_GAIN * n
         ):
@@ -229,8 +247,8 @@ class KindRun:
     def floor_fraction(self, reach: frozenset[int]) -> float:
         return self.hits / len(reach) if reach else 0.0
 
-    def progress(self, reach: frozenset[int], passes: int) -> float:
-        p1 = min(1.0, self.floor_fraction(reach) / FULL_FRACTION)
+    def progress(self, reach: frozenset[int], passes: int, full: float = FULL_FRACTION) -> float:
+        p1 = min(1.0, self.floor_fraction(reach) / full)
         n = max(1, passes)
         if n == 1:
             return p1
@@ -280,6 +298,9 @@ class RunTracker:
         # learned (field 2026-11-27: S8 Corridor read 1 min and 100 %).
         self.partial: bool = False
         self.ignored: dict[str, float] = {}
+        # The robot's usual floor % per (room, kind), or None — set by the
+        # coordinator from typical.py; scales what counts as a full pass.
+        self.usual: Any = None
         self._cand: str | None = None
         self._cand_len = 0.0
         self._cand_buf: list[tuple[float, float, float]] = []
@@ -316,10 +337,25 @@ class RunTracker:
         self._last[layer] = last
         return out
 
+    def _full(self, room: str, kind: str) -> float:
+        """Read once per run and room: the robot's usual floor % before this
+        run — the sample this run adds when it ends must not grade itself."""
+        cache = self.__dict__.setdefault("_full_cache", {})
+        if (room, kind) in cache:
+            return cache[(room, kind)]
+        if not callable(self.usual):
+            return FULL_FRACTION
+        try:
+            pct = self.usual(room, kind)
+        except Exception:  # noqa: BLE001 — a lookup must never break the run
+            pct = None
+        cache[(room, kind)] = full_fraction(pct)
+        return cache[(room, kind)]
+
     def _credit(self, geo: Geometry, room: str, kind: str, x: float, y: float, s: float) -> None:
         rg = geo.rooms.get(room)
         if rg is not None:
-            self._kind(room, kind).add(x, y, s, rg.reach, self.passes)
+            self._kind(room, kind).add(x, y, s, rg.reach, self.passes, self._full(room, kind))
 
     def _finish_active(self) -> None:
         if self.active is not None and self.active not in self.done:
@@ -394,7 +430,7 @@ class RunTracker:
             return None
         reach = geo.rooms[room].reach
         return {
-            "pct": 100 if room in self.done else round(100 * kr.progress(reach, self.passes)),
+            "pct": 100 if room in self.done else round(100 * kr.progress(reach, self.passes, self._full(room, kind))),
             "floor": round(100 * kr.floor_fraction(reach)),
             "pass": self.passes if room in self.done else kr.current_pass(self.passes),
         }

@@ -62,8 +62,17 @@ def put(rules: list[dict[str, Any]], rule: dict[str, Any]) -> None:
 
 def is_active(rule: dict[str, Any], state_of: Callable[[str], Any]) -> bool:
     """The rule's entity is in its state now (an unknown entity never is)."""
+    return holds(rule, state_of) == "match"
+
+
+def holds(rule: dict[str, Any], state_of: Callable[[str], Any]) -> str | None:
+    """How the rule keeps robots out now: ``match`` (its entity is in the
+    state), ``unknown`` (the entity is missing, unavailable or unknown — nobody
+    can say the room is free, so it is held; docs/58 A9) or None."""
     st = state_of(rule["entity_id"])
-    return st is not None and str(st) == str(rule["state"])
+    if st is not None and str(st) == str(rule["state"]):
+        return "match"
+    return "unknown" if st is None or str(st) in ("unavailable", "unknown") else None
 
 
 def blocking(
@@ -72,8 +81,11 @@ def blocking(
     """The rooms of `rooms` an active rule keeps out of a job, with why."""
     out: list[dict[str, Any]] = []
     for room in rooms:
-        for rule in table.get(room) or []:
-            if is_active(rule, state_of):
-                out.append({"room": room, "entity_id": rule["entity_id"], "state": rule["state"], "action": rule["action"]})
-                break
+        found = [(rule, how) for rule in table.get(room) or [] if (how := holds(rule, state_of))]
+        if found:
+            rule, how = next((x for x in found if x[1] == "match"), found[0])
+            row = {"room": room, "entity_id": rule["entity_id"], "state": rule["state"], "action": rule["action"]}
+            if how == "unknown":
+                row.update(state="unavailable", unknown=True)
+            out.append(row)
     return out

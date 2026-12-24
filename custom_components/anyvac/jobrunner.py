@@ -32,6 +32,7 @@ from homeassistant.core import Context, HomeAssistant, callback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
+from . import rules as rulesmod
 from .const import DOMAIN
 from .station import text as station_text, wet_block
 
@@ -66,6 +67,13 @@ MIN_START_BATTERY = 30
 JOB_MAX_AGE = timedelta(hours=6)
 # A pause before removing the room the robot is in (docs/52 §3.4).
 PAUSE_SETTLE_S = 10
+# docs/58 (1.84.0): a job whose last rooms are held by a room rule stays open
+# this long after everything else ended, so a rule that lets go still gets its
+# room cleaned.
+RULE_WAIT = timedelta(minutes=60)
+# docs/58 (1.84.0): after a restart the Roborock integration may need a while
+# to deliver a robot's data; until then its room is neither lost nor repeated.
+OFFLINE_WAIT = timedelta(minutes=10)
 # docs/54 B2 (1.71.0): a room under way longer than max(factor × estimate,
 # estimate + extra) fires `anyvac_room_overrun`, once per item.
 OVERRUN_FACTOR = 1.5
@@ -184,6 +192,16 @@ class JobRunner:
         self._rule_ents: frozenset[str] = frozenset()
         self._rule_unsub: Any = None
         self._lock = asyncio.Lock()
+        # docs/58 (1.84.0): the one command under way per robot — its phase
+        # (`settings` = the room's settings go out, `command` = the command
+        # itself, `other` = pause / home / mop wash). It runs OUTSIDE the
+        # lock: a blocking call takes up to ~11 s (field 2026-12-10), and until
+        # 1.83 it held up every other robot, every edit and the cancel.
+        self._busy: dict[str, dict[str, Any]] = {}
+        self._calls: set[Any] = set()
+        # `anyvac.cancel` with return_to_base: a robot whose command was
+        # already on its way when the job closed is sent home once more.
+        self.recall = False
         self._closed = False
         self._finished_reported = False
         self._publishing = False
@@ -393,6 +411,9 @@ class JobRunner:
             self.apply_rules()  # docs/54 B1: a rule that took hold meanwhile
             self._publish(force=True)
             await self._step()
+        # `anyvac.clean` returns once the first rooms are on their way.
+        if self._calls:
+            await asyncio.wait(set(self._calls))
 
     @callback
     def _on_coordinator_update(self) -> None:
@@ -427,22 +448,35 @@ class JobRunner:
         self._timers.pop("job", None)
         open_items = [it["id"] for it in self.items() if it["state"] not in FINAL]
         _LOGGER.warning("AnyVac job %s: still open after %s (%s); cleaning up.", self.job_id, JOB_MAX_AGE, open_items)
-        self.finish()
+        # docs/58 A15: an automation waiting for the job's end must get it.
+        for it in self.items():
+            if it["state"] not in FINAL:
+                it["state"], it["reason"] = "blocked", "timeout"
+                it["done_at"] = _iso(dt_util.utcnow())
+        self._close_reported()
 
     # -- the step: send what can be sent ----------------------------------------------
 
     async def _step(self) -> None:
         now = dt_util.utcnow()
         self._refresh_estimates()
-        for duid, q in self.queues.items():
+        for duid, q in list(self.queues.items()):
             if self._closed:
                 return
             dd = self._device(duid)
+            if q.get("restoring") and not self._reconcile_robot(q, dd, now):
+                continue
             cur = self._current(q)
             if cur is None and dd.get("status_state") in WASH_STATES:
                 self.note_washed(duid)  # the dock washed the mop at the end of a task
+            if duid in self._busy:
+                # A command to this robot is under way. The robot may take a
+                # room long before the call returns — see that at once.
+                if cur is not None and cur["state"] == "sent" and self._busy[duid]["phase"] == "command":
+                    self._note_accepted(q, cur, dd, now)
+                continue
             if q.get("pausing"):
-                await self._continue_after_pause(q, dd, now)
+                self._continue_after_pause(q, dd, now)
                 continue
             if cur is not None and cur.get("type") == "wait":
                 if not self._check_wait(q, cur, now):
@@ -450,12 +484,15 @@ class JobRunner:
                 cur = None  # the wait is over: on to the next item now
             if cur is not None:
                 if cur["state"] == "sent":
-                    await self._check_accepted(q, cur, dd, now)
+                    self._check_accepted(q, cur, dd, now)
                 else:
                     self._adopt_user_changes(q, cur, dd)
                     self._check_overrun(q, cur, dd, now)
                 continue
             if all(it["state"] in FINAL for it in q["items"]):
+                if any(self._rule_pending(it) for it in q["items"]):
+                    q["phase"] = "rule"  # reported once the rule let go or the wait is over
+                    continue
                 q["phase"] = "done"
                 self._report_vacuum(q)
                 continue
@@ -470,10 +507,13 @@ class JobRunner:
                     q["phase"] = "station"
                     continue
                 q["phase"] = "waiting_gate"
-                await self._maybe_prewash(q, dd)
+                self._maybe_prewash(q, dd)
                 continue
             if not self._robot_free(dd):
                 continue
+            retry = _parse(nxt.get("retry_at"))
+            if retry is not None and now < retry:
+                continue  # the last command failed; again in a moment
             if nxt.get("type") == "wait":
                 self._start_wait(q, nxt, now)
                 continue
@@ -481,7 +521,7 @@ class JobRunner:
             if wait:
                 q["phase"] = wait
                 continue
-            await self._send(q, nxt, dd)
+            self._send(q, nxt)
         self._hold_orphan_wet()
         self._hold_station()
         self._clear_resolved_warnings()
@@ -555,47 +595,103 @@ class JobRunner:
                      self.job_id, q["vacuum"], battery, q["charging_to"], it.get("rooms"), need)
         if not self._docked(dd) and dd.get("status_state") not in ("returning_home", "docking") and not q.get("sent_home"):
             q["sent_home"] = True
-            self.hass.async_create_task(self.hass.services.async_call(
-                "vacuum", "return_to_base", {"entity_id": q["vacuum"]}, blocking=False, context=self.context,
-            ))
+            self._send_home(q)
         self._save()
         return "charging"
 
-    async def _send(self, q: dict[str, Any], it: dict[str, Any], dd: dict[str, Any]) -> None:
+    # -- commands to a robot (one at a time each, outside the lock) ----------------------
+
+    def _launch(self, duid: str, phase: str, coro: Any, item_id: str | None = None) -> None:
+        """Run a command to `duid` in the background; the queue goes on once it
+        returned (`coro` returning True = nothing to do until the robot
+        answers). Nothing else is sent to this robot meanwhile."""
+        self._busy[duid] = {"phase": phase, "item": item_id}
+
+        async def _run() -> None:
+            waiting = False
+            try:
+                waiting = await coro is True
+            finally:
+                self._busy.pop(duid, None)
+            if not waiting:
+                await self._locked_step()
+
+        task = self.hass.async_create_task(_run())
+        self._calls.add(task)
+        task.add_done_callback(self._calls.discard)
+
+    async def _call_vacuum(self, q: dict[str, Any], service: str) -> None:
+        try:
+            await self.hass.services.async_call(
+                "vacuum", service, {"entity_id": q["vacuum"]}, blocking=True, context=self.context,
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("AnyVac job %s: %s of %s failed: %s", self.job_id, service, q["vacuum"], err)
+
+    def _send_home(self, q: dict[str, Any]) -> None:
+        self._launch(q["duid"], "other", self._call_vacuum(q, "return_to_base"))
+
+    def _send(self, q: dict[str, Any], it: dict[str, Any]) -> None:
+        """Take `it` for this robot now (nobody else gets its room) and send it
+        in the background: settings first, then the command."""
+        if it.get("held") == "station":
+            # docs/57 §12: the station was fine again in this very step.
+            it.pop("held", None)
+            it.pop("held_reason", None)
+        self._guard_hits.pop(it["id"], None)
+        it["state"] = "sent"
+        it.pop("retry_at", None)
+        q["phase"] = "starting"
+        self._launch(q["duid"], "settings", self._send_room(q, it), it["id"])
+
+    def _unsend(self, it: dict[str, Any]) -> None:
+        for k in ("sent_at", "sent_from_dock", "sent_targets", "sent_state"):
+            it.pop(k, None)
+        if it["state"] == "sent":
+            it["state"] = "queued"
+
+    async def _send_room(self, q: dict[str, Any], it: dict[str, Any]) -> bool:
+        """Settings, then the command. True once the robot has the command."""
         duid = q["duid"]
         entity = q["vacuum"]
+        await self._apply_settings(it)
+        # The world may have moved on meanwhile (docs/58 A2, A3): the job was
+        # cancelled or the room taken out. Then the robot must not start.
+        if self._closed or it["state"] != "sent":
+            return False
         # The map's target segments and the robot's state before it got the
         # command: right after a task ends the map still shows the old room's
         # segments for a while (field 2026-11-26), see `_check_accepted`.
         # Taken before the call — `dd` is the live device data.
-        before_targets = sorted(int(x) for x in dd.get("target_segments") or [])
-        before_state = dd.get("status_state")
-        from_dock = self._docked(dd)
-        battery = dd.get("battery")
-        await self._apply_settings(it)
+        dd = self._device(duid)
+        if not self._robot_free(dd):
+            self._unsend(it)  # started by hand, or it washes its mop: later
+            q["phase"] = "idle"
+            return False
+        first = q["first_sent_at"] is None
         scope = self._scope().get(duid) or set(it.get("rooms") or [])
         for coord in _coordinators(self.hass):
             # The job's scope once more: a coordinator that lost it (field
             # 2026-12-10, after a restart) learns it with the next room.
             coord.set_job_rooms(duid, scope, keep_id=True)
             coord.set_task_item(duid, set(it.get("rooms") or []), int(it.get("repeat") or 1))
-        # The item counts as sent BEFORE the call returns: on its way home the
-        # S8 takes the task within a second, yet the blocking `send_command`
-        # returns ~11 s later (field 2026-12-10: called 08:24:07.5, robot
-        # cleaning 08:24:08.1 with fan reset to balanced, call back 08:24:18.8).
-        # The settings guard (`_on_entity_change`) watches only a sent/active
-        # item, so it sat blind through the whole firmware reset window.
-        prev = it["state"]
-        self._guard_hits.pop(it["id"], None)
-        if it.get("held") == "station":
-            # docs/57 §12: the station was fine again in this very step.
-            it.pop("held", None)
-            it.pop("held_reason", None)
-        it["state"] = "sent"
+        # Everything about the item is set BEFORE the call returns: on its way
+        # home the S8 takes the task within a second, yet the blocking
+        # `send_command` returns ~11 s later (field 2026-12-10: called
+        # 08:24:07.5, robot cleaning 08:24:08.1 with fan reset to balanced, call
+        # back 08:24:18.8). The settings guard (`_on_entity_change`) watches
+        # only a sent/active item.
         it["sent_at"] = _iso(dt_util.utcnow())
-        it["sent_from_dock"] = from_dock
-        it["sent_targets"] = before_targets
-        it["sent_state"] = before_state
+        it["sent_from_dock"] = self._docked(dd)
+        it["sent_targets"] = sorted(int(x) for x in dd.get("target_segments") or [])
+        it["sent_state"] = dd.get("status_state")
+        self._busy[duid] = {"phase": "command", "item": it["id"]}
+        self.started_vacuums.add(entity)
+        if first:
+            q["first_sent_at"] = it["sent_at"]
+            q["battery_start"] = dd.get("battery")
+            q["discharged_start"] = self._discharged(duid)
+        self._save()
         if it.get("type") == "zone":
             # docs/54 B6: saved zones of the vacuum, one command.
             command, params = "app_zoned_clean", [list(z) for z in it.get("zone_params") or []]
@@ -612,29 +708,33 @@ class JobRunner:
             )
         except Exception as err:  # noqa: BLE001 - one bad item must not wedge the job
             _LOGGER.warning("AnyVac job %s: sending %s to %s failed: %s", self.job_id, it["rooms"], entity, err)
-            it["state"] = prev
-            for k in ("sent_at", "sent_from_dock", "sent_targets", "sent_state"):
-                it.pop(k, None)
+            if self._closed or it["state"] != "sent":
+                return False
+            self._unsend(it)
+            if first:
+                q["first_sent_at"] = None
             it["attempts"] = int(it.get("attempts") or 0) + 1
+            q["phase"] = "idle"
             if it["attempts"] >= 2:
                 self._block(q, it, "command failed")
             else:
+                it["retry_at"] = _iso(dt_util.utcnow() + timedelta(seconds=ACCEPT_CHECK_S))
                 self._schedule(f"retry-{it['id']}", ACCEPT_CHECK_S)
-            return
+            return False
+        if self._closed:
+            if self.recall:
+                # Cancelled while the command was on its way: the robot may
+                # have taken it after the cancel sent it home.
+                await self._call_vacuum(q, "return_to_base")
+            return False
         it["attempts"] = int(it.get("attempts") or 0) + 1
-        q["phase"] = "starting"
-        if q["first_sent_at"] is None:
-            q["first_sent_at"] = it["sent_at"]
-            q["battery_start"] = battery
-            q["discharged_start"] = self._discharged(duid)
-        self.started_vacuums.add(entity)
         _LOGGER.info("AnyVac job %s: %s <- %s (%s, repeat %s)", self.job_id, entity, it["rooms"], it["kind"], it.get("repeat"))
         self._schedule(f"accept-{duid}", ACCEPT_CHECK_S)
         self._save()
+        return True
 
-    async def _check_accepted(self, q: dict[str, Any], it: dict[str, Any], dd: dict[str, Any], now: datetime) -> None:
-        """Did the robot take the command? (docs/52 §9.2.4) The firmware ignores
-        a command it cannot take and the service still reports success."""
+    def _note_accepted(self, q: dict[str, Any], it: dict[str, Any], dd: dict[str, Any], now: datetime) -> bool:
+        """The robot took the command: the item is active. (docs/52 §9.2.4)"""
         state = dd.get("status_state")
         targets = set(dd.get("target_segments") or [])
         # The robot was free when it got the command (the runner sends only
@@ -654,12 +754,19 @@ class JobRunner:
         started = state in ACTIVE_STATES or (
             it.get("sent_from_dock") and dd.get("in_cleaning") and state in WASH_STATES
         )
-        if started and matches:
-            it["state"] = "active"
-            it["accepted_at"] = _iso(now)
-            q["phase"] = "cleaning"
-            self._save()
-            self.hass.async_create_task(self._reapply_and_verify(q["duid"], it))
+        if not (started and matches):
+            return False
+        it["state"] = "active"
+        it["accepted_at"] = _iso(now)
+        q["phase"] = "cleaning"
+        self._save()
+        self.hass.async_create_task(self._reapply_and_verify(q["duid"], it))
+        return True
+
+    def _check_accepted(self, q: dict[str, Any], it: dict[str, Any], dd: dict[str, Any], now: datetime) -> None:
+        """Did the robot take the command? The firmware ignores a command it
+        cannot take and the service still reports success."""
+        if self._note_accepted(q, it, dd, now):
             return
         sent = _parse(it.get("sent_at")) or now
         if (now - sent).total_seconds() < ACCEPT_TIMEOUT_S:
@@ -671,8 +778,7 @@ class JobRunner:
             return
         if int(it.get("attempts") or 0) < 2 and self._robot_free(dd):
             _LOGGER.info("AnyVac job %s: %s did not take %s, sending again", self.job_id, q["vacuum"], it["rooms"])
-            it["state"] = "queued"
-            await self._send(q, it, dd)
+            self._send(q, it)
             return
         self._block(q, it, "command not accepted")
 
@@ -739,10 +845,12 @@ class JobRunner:
             repeat = max(1, int(it.get("repeat") or 1))
             route = (it.get("expect") or {}).get("mop_mode") if kind == "wet" else None
             total = 0.0
+            measured = getattr(coords[0], "estimate_measured", None)
             for room in it.get("rooms") or []:
                 val = planner._estimate(q["duid"], room, kind, repeat, route)
-                if val is None:
-                    return None
+                key = planner._estimate_key(q["duid"], room, kind, route)
+                if val is None or key is None or (callable(measured) and not measured(q["duid"], *key)):
+                    return None  # a guess, or a value from before 1.84.0
                 total += float(val)
         except Exception:  # noqa: BLE001 - no yardstick, no event
             return None
@@ -1062,7 +1170,9 @@ class JobRunner:
         if q is None:
             return
         it = self._current(q)
-        if it is None:
+        busy = self._busy.get(str(duid)) or {}
+        if it is None or (it["state"] == "sent" and busy.get("phase") == "settings"):
+            # Nothing of ours ran: another task of the robot ended.
             self._adopt_finished(q, data)
             return
         if it["state"] == "sent" and not data.get("rooms_result"):
@@ -1125,7 +1235,7 @@ class JobRunner:
     # task): its task's result then counts. Rule holds and a water shortage
     # stay with their own way back.
     ADOPTABLE = frozenset({"command not accepted", "error", "interrupted", "stopped early",
-                           "could not reach the room"})
+                           "could not reach the room", "offline"})
 
     def _adopt_finished(self, q: dict[str, Any], data: dict[str, Any]) -> None:
         """A blocked room the robot then cleaned after all — "command not
@@ -1303,7 +1413,7 @@ class JobRunner:
         ]
         return max(ends) if ends else None
 
-    async def _maybe_prewash(self, q: dict[str, Any], dd: dict[str, Any]) -> None:
+    def _maybe_prewash(self, q: dict[str, Any], dd: dict[str, Any]) -> None:
         """Wash the mop while the wet robot waits for its next room, timed to be
         done when the room is ready. Only when the robot sits in the dock, the
         dock washes (a wash mode is known), the mop is not clean already, and
@@ -1332,6 +1442,9 @@ class JobRunner:
                 self._schedule(f"prewash-{q['duid']}", max(30.0, (eta - lead) * 60))
             return
         q["prewash_for"] = nxt["id"]
+        self._launch(q["duid"], "other", self._prewash(q, nxt, eta))
+
+    async def _prewash(self, q: dict[str, Any], nxt: dict[str, Any], eta: float) -> None:
         try:
             await self.hass.services.async_call(
                 "vacuum", "send_command",
@@ -1415,31 +1528,58 @@ class JobRunner:
         if unsure:
             self._schedule("finish-wait", 60)
             return
-        if all(it["state"] in FINAL for it in self.items()) and not any(q.get("pausing") for q in self.queues.values()):
-            for q in self.queues.values():
-                self._report_vacuum(q)
-            if not self._finished_reported:
-                self._finished_reported = True
-                now = dt_util.utcnow()
-                self.hass.bus.async_fire(f"{DOMAIN}_job_finished", {
-                    "job_id": self.job_id,
-                    "started_at": _iso(self.started_at),
-                    "finished_at": _iso(now),
-                    "duration_min": round((now - self.started_at).total_seconds() / 60),
-                    "vacuums": [q["vacuum"] for q in self.queues.values()],
-                    # docs/54 B4: % each robot spent in the job.
-                    "battery_used": {
-                        q["vacuum"]: self._battery_used(q)
-                        for q in self.queues.values() if q.get("first_sent_at")
-                    },
-                    "rooms_done": sorted({r for it in self.items() if it["state"] == "done" for r in it.get("rooms") or []}),
-                    "blocked": [
-                        {"room": r, "kind": it["kind"], "vacuum": it.get("vacuum"), "reason": it.get("reason")}
-                        for it in self.items() if it["state"] == "blocked" for r in it.get("rooms") or []
-                    ],
-                    "warnings": list(self.warnings),
-                })
-            self.finish()
+        if not all(it["state"] in FINAL for it in self.items()) or any(q.get("pausing") for q in self.queues.values()):
+            return
+        # docs/58 (1.84.0): rooms a rule holds may still come — wait for it.
+        left = self._rule_wait_left()
+        if left > 0:
+            self._schedule("rule-wait", left + 1)
+            return
+        self._close_reported()
+
+    def _rule_pending(self, it: dict[str, Any]) -> bool:
+        """Held by a room rule that may still let go (docs/58)."""
+        return (it["state"] == "blocked" and it.get("reason") == "rule"
+                and it.get("rule_resume", True) and self._rule_wait_left() > 0)
+
+    def _rule_wait_left(self) -> float:
+        """Seconds the job still waits for rooms held by a rule: RULE_WAIT
+        after everything else ended; 0 without such a room."""
+        held = [it for it in self.items() if it["state"] == "blocked" and it.get("reason") == "rule" and it.get("rule_resume", True)]
+        if not held:
+            return 0.0
+        if any(it["state"] not in FINAL for it in self.items()):
+            return RULE_WAIT.total_seconds()
+        ends = [d for it in self.items() if (d := _parse(it.get("done_at")))]
+        last = max(ends, default=self.started_at)
+        return max(0.0, (last + RULE_WAIT - dt_util.utcnow()).total_seconds())
+
+    def _close_reported(self) -> None:
+        """The job is over: one report per vacuum, one for the job, tear down."""
+        for q in self.queues.values():
+            self._report_vacuum(q)
+        if not self._finished_reported:
+            self._finished_reported = True
+            now = dt_util.utcnow()
+            self.hass.bus.async_fire(f"{DOMAIN}_job_finished", {
+                "job_id": self.job_id,
+                "started_at": _iso(self.started_at),
+                "finished_at": _iso(now),
+                "duration_min": round((now - self.started_at).total_seconds() / 60),
+                "vacuums": [q["vacuum"] for q in self.queues.values()],
+                # docs/54 B4: % each robot spent in the job.
+                "battery_used": {
+                    q["vacuum"]: self._battery_used(q)
+                    for q in self.queues.values() if q.get("first_sent_at")
+                },
+                "rooms_done": sorted({r for it in self.items() if it["state"] == "done" for r in it.get("rooms") or []}),
+                "blocked": [
+                    {"room": r, "kind": it["kind"], "vacuum": it.get("vacuum"), "reason": it.get("reason")}
+                    for it in self.items() if it["state"] == "blocked" for r in it.get("rooms") or []
+                ],
+                "warnings": list(self.warnings),
+            })
+        self.finish()
 
     # -- edits (anyvac.edit_job, docs/52 §3.4) ------------------------------------------------
 
@@ -1466,14 +1606,9 @@ class JobRunner:
                 elif it["state"] in ("sent", "active"):
                     if it.get("batch") and len(it["rooms"]) > 1:
                         raise ValueError(f"{q['vacuum']} runs {room} in a batch it already started")
+                    self._interrupt(q, it)
                     it["state"] = "removed"
                     it["done_at"] = _iso(dt_util.utcnow())
-                    q["pausing"] = {"at": _iso(dt_util.utcnow())}
-                    q["phase"] = "pausing"
-                    for coord in _coordinators(self.hass):
-                        coord.discard_task(q["duid"])
-                        coord.set_task_item(q["duid"], None)
-                    self.hass.async_create_task(self._pause(q))
                     changed.append(it["id"])
         if kind == "dry":
             # Vacuuming skipped on purpose: the mop may go (docs/55).
@@ -1481,31 +1616,54 @@ class JobRunner:
         self._after_edit()
         return changed
 
-    async def _pause(self, q: dict[str, Any]) -> None:
-        try:
-            await self.hass.services.async_call(
-                "vacuum", "pause", {"entity_id": q["vacuum"]}, blocking=True, context=self.context,
-            )
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("AnyVac job %s: pause of %s failed: %s", self.job_id, q["vacuum"], err)
-        self._schedule(f"pause-{q['duid']}", PAUSE_SETTLE_S)
-
-    async def _continue_after_pause(self, q: dict[str, Any], dd: dict[str, Any], now: datetime) -> None:
-        since = _parse((q.get("pausing") or {}).get("at")) or now
-        if dd.get("status_state") not in ("paused", "idle", "charging", "charging_complete") and (now - since).total_seconds() < 30:
+    def _interrupt(self, q: dict[str, Any], it: dict[str, Any]) -> None:
+        """The room `it` a robot was sent to is taken from it (the caller sets
+        its new state). Only settings out yet: `_send_room` stops by itself.
+        Otherwise the robot is paused and then gets its next item."""
+        busy = self._busy.get(q["duid"]) or {}
+        if it["state"] == "sent" and busy.get("phase") == "settings" and busy.get("item") == it["id"]:
+            q["phase"] = "idle"
             return
+        if it["state"] == "active" and it.get("kind") == "wet":
+            q["last_kind"] = "wet"  # the mop is used: its wash rules apply
+        q["pausing"] = {"at": _iso(dt_util.utcnow())}
+        q["phase"] = "pausing"
+        for coord in _coordinators(self.hass):
+            coord.discard_task(q["duid"])
+            coord.set_task_item(q["duid"], None)
+        self.hass.async_create_task(self._pause(q))
+
+    async def _pause(self, q: dict[str, Any]) -> None:
+        await self._call_vacuum(q, "pause")
+        if not self._closed:
+            self._schedule(f"pause-{q['duid']}", PAUSE_SETTLE_S)
+
+    def _continue_after_pause(self, q: dict[str, Any], dd: dict[str, Any], now: datetime) -> None:
+        pausing = q.get("pausing") or {}
+        since = _parse(pausing.get("at")) or now
+        state = dd.get("status_state")
+        if state not in ("paused", "idle", "charging", "charging_complete"):
+            if (now - since).total_seconds() < 30:
+                return
+            if state in ACTIVE_STATES and int(pausing.get("tries") or 0) < 2:
+                # The pause came before the robot took the room: once more.
+                q["pausing"] = {"at": _iso(now), "tries": int(pausing.get("tries") or 0) + 1}
+                self.hass.async_create_task(self._pause(q))
+                return
         q.pop("pausing", None)
         nxt = self._next_ready(q)
-        if nxt is not None:
-            await self._send(q, nxt, dd)  # a paused robot takes a new task (docs/52 §2.2)
-            return
-        try:
-            await self.hass.services.async_call(
-                "vacuum", "return_to_base", {"entity_id": q["vacuum"]}, blocking=True, context=self.context,
-            )
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("AnyVac job %s: return_to_base of %s failed: %s", self.job_id, q["vacuum"], err)
-        q["phase"] = "returning"
+        # The next item gets the same checks as any other (docs/58 A12): a wait
+        # is not a room to send, a used mop is washed first, a low battery
+        # charges first. Until 1.83 the item was sent whatever it was.
+        wait = None
+        if nxt is not None and nxt.get("type") != "wait":
+            wait = self._wait_reason(q, nxt, dd)
+            if wait is None:
+                self._send(q, nxt)  # a paused robot takes a new task (docs/52 §2.2)
+                return
+        q["phase"] = wait or "returning"
+        if q["duid"] not in self._busy and state not in DOCKED_STATES:
+            self._send_home(q)
 
     # -- waits and zones (docs/54 B6) ---------------------------------------------------
 
@@ -1698,52 +1856,76 @@ class JobRunner:
         async with self._lock:
             if self._closed:
                 return
-            if self.apply_rules(entity_id):
+            if self.apply_rules():
                 self._save()
             await self._step()
 
-    def apply_rules(self, entity_id: str | None = None) -> bool:
+    def _holding_rule(self, rules: list[dict[str, Any]]) -> tuple[dict[str, Any], str] | None:
+        """The rule that keeps robots out of a room now, and how: ``match``, or
+        ``unknown`` — its entity is unavailable, so nobody can say the room is
+        free (docs/58 A9, the user's decision 2026-12-24: hold)."""
+        def state_of(entity_id: str) -> Any:
+            st = self.hass.states.get(entity_id)
+            return None if st is None else st.state
+
+        found = [(r, how) for r in rules if (how := rulesmod.holds(r, state_of))]
+        return next((x for x in found if x[1] == "match"), found[0] if found else None)
+
+    def rules_changed(self) -> None:
+        """A rule was set or removed while the job runs."""
+        if self.apply_rules():
+            self._after_edit()
+        else:
+            self._watch_rules()
+
+    def apply_rules(self) -> bool:
         """A rule took hold: its room's waiting items are held (reason `rule`),
-        with `stop` also the one under way. A rule that let go gives the items
-        it held back to the queue (`resume`). One `anyvac_room_rule` event per
-        room and change. True when anything changed."""
+        with `stop` also the one under way (only on a real match — a sensor
+        dropping out never stops a robot in the room). Items go back to the
+        queue once NO rule of the room holds it any more (docs/58 A10, A11) and
+        the rule that held them had `resume` (or was only unavailable, or is
+        gone). One `anyvac_room_rule` event per room and change. True when
+        anything changed."""
         rules = self._rules()
         events: dict[tuple[str, str, bool], dict[str, Any]] = {}
         now = dt_util.utcnow()
         for q in self.queues.values():
             for it in q["items"]:
                 rooms = it.get("rooms") or []
-                if len(rooms) != 1:
+                if len(rooms) != 1 or it.get("ignore_rules"):
                     continue  # a batch of several rooms runs as one command
                 room = rooms[0]
-                for rule in rules.get(room) or []:
-                    if entity_id and rule["entity_id"] != entity_id:
+                own = rules.get(room) or []
+                hold = self._holding_rule(own)
+
+                def note(rule: dict[str, Any], active: bool, item_id: str = it["id"], room: str = room) -> None:
+                    ev = events.setdefault((room, rule["entity_id"], active), {"rule": rule, "items": []})
+                    ev["items"].append(item_id)
+
+                if hold is not None:
+                    rule, how = hold
+                    if it["state"] == "queued":
+                        self._hold_by_rule(it, rule, how, now)
+                        note(rule, True)
+                    elif it["state"] in ("sent", "active") and rule["action"] == "stop" and how == "match":
+                        self._interrupt(q, it)
+                        self._hold_by_rule(it, rule, how, now)
+                        note(rule, True)
+                    elif it["state"] == "blocked" and it.get("reason") == "rule":
+                        # Still held, maybe by another rule than before.
+                        self._name_rule(it, rule, how)
+                elif it["state"] == "blocked" and it.get("reason") == "rule":
+                    ent = it.get("rule_entity")
+                    old = next((r for r in own if r["entity_id"] == ent), None)
+                    if old is not None and not it.get("rule_resume", True):
                         continue
-                    st = self.hass.states.get(rule["entity_id"])
-                    active = st is not None and str(st.state) == str(rule["state"])
-                    key = (room, rule["entity_id"], active)
-                    ev = events.setdefault(key, {"rule": rule, "items": []})
-                    if active and it["state"] == "queued":
-                        self._hold_by_rule(it, rule, now)
-                        ev["items"].append(it["id"])
-                    elif active and it["state"] in ("sent", "active") and rule["action"] == "stop":
-                        self._hold_by_rule(it, rule, now)
-                        q["pausing"] = {"at": _iso(now)}
-                        q["phase"] = "pausing"
-                        for coord in _coordinators(self.hass):
-                            coord.discard_task(q["duid"])
-                            coord.set_task_item(q["duid"], None)
-                        self.hass.async_create_task(self._pause(q))
-                        ev["items"].append(it["id"])
-                    elif (not active and it["state"] == "blocked" and it.get("reason") == "rule"
-                          and it.get("rule_entity") == rule["entity_id"] and rule.get("resume", True)):
-                        it["state"] = "queued"
-                        for k in ("reason", "rule_entity", "done_at", "sent_at", "accepted_at",
-                                  "sent_from_dock", "baseline", "overrun_at", "overrun_est"):
-                            it.pop(k, None)
-                        it["attempts"] = 0
-                        q["reported"] = False
-                        ev["items"].append(it["id"])
+                    it["state"] = "queued"
+                    for k in ("reason", "rule_entity", "rule_resume", "rule_unknown", "done_at", "sent_at",
+                              "accepted_at", "sent_from_dock", "baseline", "overrun_at", "overrun_est"):
+                        it.pop(k, None)
+                    it["attempts"] = 0
+                    q["reported"] = False
+                    note(old or {"entity_id": ent, "state": None, "action": "skip"}, False)
         changed = False
         for (room, ent, active), ev in events.items():
             if not ev["items"]:
@@ -1758,11 +1940,18 @@ class JobRunner:
         return changed
 
     @staticmethod
-    def _hold_by_rule(it: dict[str, Any], rule: dict[str, Any], now: datetime) -> None:
+    def _name_rule(it: dict[str, Any], rule: dict[str, Any], how: str) -> None:
+        it["rule_entity"] = rule["entity_id"]
+        # An unavailable entity is no verdict: the room comes back with it.
+        it["rule_resume"] = bool(rule.get("resume", True)) or how == "unknown"
+        it["rule_unknown"] = how == "unknown"
+
+    @classmethod
+    def _hold_by_rule(cls, it: dict[str, Any], rule: dict[str, Any], how: str, now: datetime) -> None:
         it["state"] = "blocked"
         it["reason"] = "rule"
-        it["rule_entity"] = rule["entity_id"]
         it["done_at"] = _iso(now)
+        cls._name_rule(it, rule, how)
 
     def add_items(self, items: list[dict[str, Any]], wash: dict[str, dict[str, Any]] | None = None) -> list[str]:
         """New rooms for the running job. An item for a room+kind the job
@@ -1775,8 +1964,18 @@ class JobRunner:
             q = self.queues.get(it["duid"])
             if q is not None and q["batch"] and any(x["state"] in ("sent", "active") for x in q["items"]):
                 raise ValueError(f"{q['vacuum']} runs a batch it already started")
+            # docs/58 A14: a room that ended blocked and is added again starts
+            # over — the old row goes, the new one is what runs.
+            for old in self.items():
+                if (old["state"] == "blocked" and old.get("kind") == it["kind"]
+                        and set(old.get("rooms") or []) <= set(it.get("rooms") or []) and old.get("rooms")):
+                    old["state"] = "removed"
             new = self._add_item(dict(it), wash=(wash or {}).get(it["duid"]))
             added.append(new["id"])
+            if it["kind"] == "dry":
+                for room in it.get("rooms") or []:
+                    self.dry_rooms_done.discard(room)
+                    self._requeue_held_wet(room)
         self._after_edit()
         return added
 
@@ -1938,44 +2137,66 @@ class JobRunner:
     def _reconcile(self) -> None:
         """After a restart (docs/52 §9.5): match what each robot does now with
         the item we had sent it."""
+        now = dt_util.utcnow()
         for duid, q in self.queues.items():
             q.pop("pausing", None)
             it = self._current(q)
             if it is None or it.get("type") == "wait":
                 continue  # a wait goes on by its clock / entity (docs/54 B6)
-            dd = self._device(duid)
-            state = dd.get("status_state")
-            targets = set(dd.get("target_segments") or [])
-            if not dd:
-                it["state"], it["reason"] = "blocked", "offline"
-            elif state == "error":
-                it["state"], it["reason"] = "blocked", "error"
-            elif dd.get("in_cleaning") and state in ACTIVE_STATES | WASH_STATES:
-                if it.get("type") == "zone" or not targets or targets == set(it["segments"]):
-                    it["state"] = "active"
-                    for coord in _coordinators(self.hass):
-                        coord.set_task_item(duid, set(it.get("rooms") or []), int(it.get("repeat") or 1))
-                    # The restart may have cut the send-again-and-check after the
-                    # robot took the room (field 2026-11-27: S7 took the Bedroom at
-                    # 10:23:23, HA restarted at 10:24, and S7 vacuumed it with the
-                    # mop down and water on — its firmware had reset the settings
-                    # when the Kitchen task closed). Apply them once more and
-                    # check; a change the user made on the robot was already
-                    # taken into the item's settings, so it is what gets applied.
-                    it.pop("baseline", None)
-                    self.hass.async_create_task(self._reapply_and_verify(duid, it))
-                else:
-                    self._warn(f"{q['vacuum']} cleans something else than the job sent; the job stopped")
-                    for x in q["items"]:
-                        if x["state"] not in FINAL:
-                            x["state"], x["reason"] = "blocked", "robot runs another clean"
-            else:
-                # Not finished as far as we know: again rather than skipped.
-                it["state"] = "queued"
-                it["attempts"] = 0
-                q["items"].remove(it)
-                q["items"].insert(0, it)
+            q["restoring"] = _iso(now)
+            self._reconcile_robot(q, self._device(duid), now)
         self._save()
+
+    def _reconcile_robot(self, q: dict[str, Any], dd: dict[str, Any], now: datetime) -> bool:
+        """One robot after a restart; False while its data is not there yet
+        (docs/58 A13: the Roborock integration may start after AnyVac)."""
+        duid = q["duid"]
+        it = self._current(q)
+        state = dd.get("status_state")
+        if it is not None and state is None:
+            since = _parse(q.get("restoring")) or now
+            if now - since < OFFLINE_WAIT:
+                self._schedule(f"restore-{duid}", ACCEPT_CHECK_S)
+                return False
+            q.pop("restoring", None)
+            self._block(q, it, "offline")
+            return True
+        q.pop("restoring", None)
+        if it is None:
+            return True
+        targets = set(dd.get("target_segments") or [])
+        if state == "error":
+            it["state"], it["reason"] = "blocked", "error"
+            it["done_at"] = _iso(now)
+        elif dd.get("in_cleaning") and state in ACTIVE_STATES | WASH_STATES:
+            if it.get("type") == "zone" or not targets or targets == set(it["segments"]):
+                it["state"] = "active"
+                it.setdefault("accepted_at", it.get("sent_at") or _iso(now))
+                for coord in _coordinators(self.hass):
+                    coord.set_task_item(duid, set(it.get("rooms") or []), int(it.get("repeat") or 1))
+                # The restart may have cut the send-again-and-check after the
+                # robot took the room (field 2026-11-27: S7 took the Bedroom at
+                # 10:23:23, HA restarted at 10:24, and S7 vacuumed it with the
+                # mop down and water on — its firmware had reset the settings
+                # when the Kitchen task closed). Apply them once more and
+                # check; a change the user made on the robot was already
+                # taken into the item's settings, so it is what gets applied.
+                it.pop("baseline", None)
+                self.hass.async_create_task(self._reapply_and_verify(duid, it))
+            else:
+                self._warn(f"{q['vacuum']} cleans something else than the job sent; the job stopped")
+                for x in q["items"]:
+                    if x["state"] not in FINAL:
+                        x["state"], x["reason"] = "blocked", "robot runs another clean"
+                        x["done_at"] = _iso(now)
+        else:
+            # Not finished as far as we know: again rather than skipped.
+            it["state"] = "queued"
+            it["attempts"] = 0
+            q["items"].remove(it)
+            q["items"].insert(0, it)
+        self._save()
+        return True
 
     # -- teardown ------------------------------------------------------------------------------
 

@@ -103,17 +103,18 @@ def test_by_room_washing_docks_after_every_wet_room() -> None:
     )
 
 
-def test_by_time_washing_chains_until_the_interval_is_reached() -> None:
-    """Washing by time (15 min): two 10-min rooms are chained (10 < 15), the
-    third waits for a wash (20 >= 15)."""
+def test_by_time_washing_comes_before_a_room_that_would_pass_the_interval() -> None:
+    """Washing by time (15 min), as the runner does it (docs/59 §3): the second
+    10-min room would end at 20 min, so the mop is washed before it; the third
+    (10 + 4 = 14) is chained."""
     est = {"s8": {"A": {"wet": 10}, "B": {"wet": 10}, "C": {"wet": 4}}}
     result = _planner(est, {"s8": _dev(interval=15)})._estimate_timeline(
         dry_assign={}, wet_assign={"s8": ["A", "B", "C"]}
     )
     wet = result["timeline"]["wet"]
     assert wet["A"] == pytest.approx(PRE_WASH_MIN + 10)
-    assert wet["B"] == pytest.approx(PRE_WASH_MIN + 20 + G)
-    assert wet["C"] == pytest.approx(PRE_WASH_MIN + 20 + G + END_WASH_MIN + 4)
+    assert wet["B"] == pytest.approx(PRE_WASH_MIN + 10 + END_WASH_MIN + 10)
+    assert wet["C"] == pytest.approx(PRE_WASH_MIN + 10 + END_WASH_MIN + 10 + G + 4)
 
 
 def test_long_room_washes_inside_the_task() -> None:

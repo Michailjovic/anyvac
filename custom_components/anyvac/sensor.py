@@ -111,6 +111,10 @@ class AnyVacMapSensor(CoordinatorEntity[AnyVacCoordinator], SensorEntity):
             "last_incident",
             # 1.83.0 — camera obstacles (docs/57 §12).
             "obstacles", "obstacles_px", "obstacles_home_px",
+            # 1.84.0 (docs/58 A22) — change with every map while mopping or
+            # belong to the card alone.
+            "mop_dirty", "mop_min_since_wash", "water_off", "vacuum_error",
+            "map_entity", "battery", "mop_blocked",
         }
     )
 

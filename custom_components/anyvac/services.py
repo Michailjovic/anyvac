@@ -77,7 +77,6 @@ from homeassistant.exceptions import (
     Unauthorized,
     UnknownUser,
 )
-from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
 from . import dpsprobe, livediff, localprobe, mapblocks
@@ -2119,6 +2118,14 @@ def _pick_service_point(points: list[dict[str, Any]], name: str | None, duid: st
     raise HomeAssistantError(f"anyvac: vacuum '{duid}' has no service point '{name}'")
 
 
+def _mark_ignore_rules(items: list[dict[str, Any]], call: ServiceCall) -> None:
+    """`ignore_rules` holds for the whole job, not only for its start: until
+    1.83 the runner applied the rules again a moment later and held the room."""
+    if call.data.get("ignore_rules"):
+        for it in items:
+            it["ignore_rules"] = True
+
+
 def _apply_room_rules(coord: Any, rooms: list[str], call: ServiceCall) -> tuple[list[str], list[dict[str, Any]]]:
     """docs/54 B1: leave out the rooms an active room rule holds now (unless the
     call says `ignore_rules`); the rooms to plan and what was left out."""
@@ -2324,6 +2331,7 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
             batch=call.data.get("batch"),
         )
         plan["skipped"] = skipped
+        _mark_ignore_rules(items, call)
         # docs/57 §12 (1.81.0): a mop robot that cannot mop right now (no
         # water, no mop, dock tank) — its wet rooms will wait for it.
         plan["station"] = _station_blocks(items)
@@ -2405,6 +2413,7 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
             )
             if not items:
                 raise HomeAssistantError(f"anyvac.edit_job: no capable vacuum for {add}")
+            _mark_ignore_rules(items, call)
             wash = {it["duid"]: planner.wash_info(it["duid"]) for it in items}
             runner = await _start_job(
                 hass, items, mode=call.data.get("mode") or "dry", settings=settings,
@@ -2430,7 +2439,7 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
             if add:
                 if call.data.get("preset"):
                     settings = _call_settings("edit_job", planner, coord, call)
-                busy = {(r, it["kind"]) for it in job.items() if it["state"] not in ("removed",) for r in it.get("rooms") or []}
+                busy = {(r, it["kind"]) for it in job.items() if it["state"] not in ("removed", "blocked") for r in it.get("rooms") or []}
                 # A new room joins the queue of the robot the planner picks,
                 # behind what it already has; the wet pass is gated as usual.
                 items, _plan = planner.build_tasks(
@@ -2438,6 +2447,7 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
                     settings=settings, vacuums=call.data.get("vacuums") or getattr(job, "vacuums", None),
                 )
                 items = [it for it in items if not all((r, it["kind"]) in busy for r in it["rooms"])]
+                _mark_ignore_rules(items, call)
                 wash = {it["duid"]: planner.wash_info(it["duid"]) for it in items}
                 out["added"] = job.add_items(items, wash)
             if call.data.get("settings") and not add:
@@ -2568,16 +2578,14 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
         except ValueError as err:
             raise HomeAssistantError(f"anyvac.set_room_rule: {err}") from err
         for job in _active_jobs(hass):
-            if job.apply_rules(call.data["entity_id"]):
-                job._save()
-            job._watch_rules()
+            job.rules_changed()
 
     async def _handle_remove_room_rule(call: ServiceCall) -> None:
         _, coord = _planner()
         if not coord.remove_room_rule(call.data["room"], call.data.get("entity_id")):
             raise HomeAssistantError(f"anyvac.remove_room_rule: no such rule for {call.data['room']}")
         for job in _active_jobs(hass):
-            job._watch_rules()
+            job.rules_changed()
 
     async def _handle_set_saved_zone(call: ServiceCall) -> None:
         duid = _resolve_target_duid(hass, call)
@@ -3511,8 +3519,11 @@ def async_register_services(hass: HomeAssistant) -> None:  # noqa: C901 - one re
             coord.note_live_view(duids)
 
     async def _handle_cancel(call: ServiceCall) -> None:
+        home = call.data.get("return_to_base", True)
+        for job in _active_jobs(hass):
+            job.recall = home  # also a robot whose command is on its way now
         started = _cancel_jobs(hass)
-        if call.data.get("return_to_base", True) and started:
+        if home and started:
             await hass.services.async_call(
                 "vacuum",
                 "return_to_base",

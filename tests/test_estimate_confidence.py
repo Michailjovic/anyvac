@@ -37,13 +37,13 @@ def _coord() -> AnyVacCoordinator:
 
 def test_learning_tracks_the_prediction_error() -> None:
     c = _coord()
-    c._learn_estimate("d1", "Kitchen", "dry", 10.0)
+    c._learn_task_time("d1", "Kitchen", "dry", 10.0)
     assert c.estimate_stats("d1", "Kitchen", "dry") == {"n": 1}
-    c._learn_estimate("d1", "Kitchen", "dry", 12.0)  # predicted 10 → 20 % off
+    c._learn_task_time("d1", "Kitchen", "dry", 12.0)  # predicted 10 → 20 % off
     st = c.estimate_stats("d1", "Kitchen", "dry")
     assert st["n"] == 2 and st["err"] == pytest.approx(0.2)
-    est = c._estimates["d1"]["Kitchen"]["dry"]  # 10.8
-    c._learn_estimate("d1", "Kitchen", "dry", est)  # spot on
+    est = c._estimates["d1"]["Kitchen"]["dry"]  # the median, 11
+    c._learn_task_time("d1", "Kitchen", "dry", est)  # spot on
     st = c.estimate_stats("d1", "Kitchen", "dry")
     assert st["n"] == 3 and st["err"] == pytest.approx(0.12)
     table = c.estimate_confidence_table("d1")
